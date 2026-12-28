@@ -70,10 +70,15 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-export function formatFriendlyFirebaseError(error: unknown): string {
+export function formatFriendlyFirebaseError(
+  error: unknown,
+  context: 'admin' | 'visitor' = 'admin',
+): string {
   const raw = error instanceof Error ? error.message : String(error);
   if (raw.includes('Quota exceeded')) {
-    return 'Daily database quota exceeded. It resets at midnight Pacific time.';
+    return context === 'visitor'
+      ? 'Too many updates right now. Please try again later.'
+      : 'Daily database quota exceeded. It resets at midnight Pacific time.';
   }
   if (raw.includes('auth/popup-closed-by-user')) {
     return 'Sign-in window was closed before finishing.';
@@ -86,14 +91,16 @@ export function formatFriendlyFirebaseError(error: unknown): string {
     return `Domain "${host}" needs to be added to Firebase Authentication Authorized Domains.`;
   }
   if (raw.includes('Missing or insufficient permissions') || raw.includes('permission-denied')) {
-    return 'Permission denied. Make sure you are signed in with the authorized admin Google account.';
+    return context === 'visitor'
+      ? 'Could not update reaction right now. Please try again.'
+      : 'Permission denied. Make sure you are signed in with the authorized admin Google account.';
   }
   if (raw.includes('the client is offline')) {
     return 'Unable to reach the online database right now. Check your internet connection.';
   }
   try {
     const parsed = JSON.parse(raw) as { error?: string };
-    if (parsed.error) return formatFriendlyFirebaseError(parsed.error);
+    if (parsed.error) return formatFriendlyFirebaseError(parsed.error, context);
   } catch {
     // Plain error message
   }

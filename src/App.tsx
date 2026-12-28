@@ -211,7 +211,7 @@ export default function App() {
       (err) => {
         if (!mounted) return;
         console.error('Real-time sync error:', err);
-        setCloudError(formatFriendlyFirebaseError(err));
+        setCloudError(formatFriendlyFirebaseError(err, 'visitor'));
       },
     );
 
@@ -540,19 +540,18 @@ export default function App() {
       setChannelState(nextState);
       await saveChannelState(nextState);
 
-      if (hasCloudChannelDoc) {
-        try {
-          await applyVisitorReactionCloud(postId, previousEmoji, emoji, isRemoving);
-        } catch (err) {
-          // Roll back optimistic change if server rejected it
-          setChannelState(prevState);
-          setVisitorReactions(prevVisitorMap);
-          saveVisitorReactions(prevVisitorMap);
-          showToast(formatFriendlyFirebaseError(err));
-        }
+      try {
+        await applyVisitorReactionCloud(postId, previousEmoji, emoji, isRemoving);
+      } catch (err) {
+        // Roll back optimistic change if server rejected it
+        setChannelState(prevState);
+        void saveChannelState(prevState);
+        setVisitorReactions(prevVisitorMap);
+        saveVisitorReactions(prevVisitorMap);
+        showToast(formatFriendlyFirebaseError(err, 'visitor'));
       }
     },
-    [channelState, visitorReactions, hasCloudChannelDoc, showToast],
+    [channelState, visitorReactions, showToast],
   );
 
   // Sync document title dynamically with channel name

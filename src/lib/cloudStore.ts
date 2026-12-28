@@ -700,20 +700,36 @@ export async function applyVisitorReactionCloud(
       const snap = await tx.get(postRef);
       if (!snap.exists()) return;
       const currentData = snap.data() as Partial<FirestorePostData>;
-      const nextReactions: ReactionCounts = { ...sanitizeReactions(currentData.reactions) };
+      const baseReactions: ReactionCounts = { ...sanitizeReactions(currentData.reactions) };
+      const nextReactions: ReactionCounts = { ...baseReactions };
+      let changed = false;
 
       if (previousEmoji) {
-        const prevCount = Math.max(0, (nextReactions[previousEmoji] ?? 0) - 1);
-        if (prevCount > 0) {
-          nextReactions[previousEmoji] = prevCount;
-        } else {
-          delete nextReactions[previousEmoji];
+        const currentPrev = nextReactions[previousEmoji] ?? 0;
+        if (currentPrev > 0) {
+          const prevCount = currentPrev - 1;
+          if (prevCount > 0) {
+            nextReactions[previousEmoji] = prevCount;
+          } else {
+            delete nextReactions[previousEmoji];
+          }
+          changed = true;
         }
       }
 
       if (!isRemoving) {
         nextReactions[nextEmoji] = (nextReactions[nextEmoji] ?? 0) + 1;
+        changed = true;
       }
+
+      // Skip no-op writes (e.g., stale local selection after admin cleared counts)
+      if (!changed) return;
+
+      // Ensure at least one emoji count actually differs from current server state
+      const differs =
+        (previousEmoji ? (nextReactions[previousEmoji] ?? 0) !== (baseReactions[previousEmoji] ?? 0) : false) ||
+        (nextReactions[nextEmoji] ?? 0) !== (baseReactions[nextEmoji] ?? 0);
+      if (!differs) return;
 
       tx.update(postRef, { reactions: nextReactions });
     });

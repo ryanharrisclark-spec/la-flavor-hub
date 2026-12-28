@@ -43,6 +43,10 @@ service cloud.firestore {
       );
     }
 
+    function reactionCount(mapData, key) {
+      return key in mapData ? mapData[key] : 0;
+    }
+
     function isValidReactionKeyCount(mapData, key) {
       return !(key in mapData) || (
         mapData[key] is int &&
@@ -51,10 +55,10 @@ service cloud.firestore {
       );
     }
 
-    function isValidReactionDelta(newMap, oldMap, key) {
-      return (
-        ((key in newMap ? newMap[key] : 0) - (key in oldMap ? oldMap[key] : 0)) >= -1 &&
-        ((key in newMap ? newMap[key] : 0) - (key in oldMap ? oldMap[key] : 0)) <= 1
+    function isValidReactionDelta(newMap, oldMap, affected, key) {
+      return !(key in affected) || (
+        reactionCount(newMap, key) >= reactionCount(oldMap, key) - 1 &&
+        reactionCount(newMap, key) <= reactionCount(oldMap, key) + 1
       );
     }
 
@@ -78,19 +82,23 @@ service cloud.firestore {
     }
 
     function isValidVisitorReactionDeltas(newMap, oldMap) {
-      return newMap.diff(oldMap).affectedKeys().size() >= 1 &&
-        newMap.diff(oldMap).affectedKeys().size() <= 2 &&
-        isValidReactionDelta(newMap, oldMap, '👍') &&
-        isValidReactionDelta(newMap, oldMap, '❤️') &&
-        isValidReactionDelta(newMap, oldMap, '🔥') &&
-        isValidReactionDelta(newMap, oldMap, '🥰') &&
-        isValidReactionDelta(newMap, oldMap, '👏') &&
-        isValidReactionDelta(newMap, oldMap, '😁') &&
-        isValidReactionDelta(newMap, oldMap, '🎉') &&
-        isValidReactionDelta(newMap, oldMap, '🤩') &&
-        isValidReactionDelta(newMap, oldMap, '😮') &&
-        isValidReactionDelta(newMap, oldMap, '🙏') &&
-        isValidReactionDelta(newMap, oldMap, '💯');
+      let affected = newMap.diff(oldMap).affectedKeys();
+      return affected.size() >= 1 &&
+        affected.size() <= 2 &&
+        affected.hasOnly([
+          '👍', '❤️', '🔥', '🥰', '👏', '😁', '🎉', '🤩', '😮', '🙏', '💯'
+        ]) &&
+        isValidReactionDelta(newMap, oldMap, affected, '👍') &&
+        isValidReactionDelta(newMap, oldMap, affected, '❤️') &&
+        isValidReactionDelta(newMap, oldMap, affected, '🔥') &&
+        isValidReactionDelta(newMap, oldMap, affected, '🥰') &&
+        isValidReactionDelta(newMap, oldMap, affected, '👏') &&
+        isValidReactionDelta(newMap, oldMap, affected, '😁') &&
+        isValidReactionDelta(newMap, oldMap, affected, '🎉') &&
+        isValidReactionDelta(newMap, oldMap, affected, '🤩') &&
+        isValidReactionDelta(newMap, oldMap, affected, '😮') &&
+        isValidReactionDelta(newMap, oldMap, affected, '🙏') &&
+        isValidReactionDelta(newMap, oldMap, affected, '💯');
     }
 
     function isValidMediaList(listData) {
@@ -178,7 +186,8 @@ service cloud.firestore {
     }
 
     function reactionsAreEnabled() {
-      return get(/databases/$(database)/documents/channel/main).data.reactionsEnabled == true;
+      let channelPath = /databases/$(database)/documents/channel/main;
+      return exists(channelPath) && get(channelPath).data.reactionsEnabled == true;
     }
 
     // ---- Health Check Document (used by startup testConnection) ----

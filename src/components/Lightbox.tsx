@@ -26,7 +26,9 @@ export function Lightbox({
 
   const current = items[index];
   const rawSrc = current
-    ? current.blobKey && resolvedUrls[current.blobKey]
+    ? current.mediaId && resolvedUrls[current.mediaId]
+      ? resolvedUrls[current.mediaId]
+      : current.blobKey && resolvedUrls[current.blobKey]
       ? resolvedUrls[current.blobKey]
       : current.src
     : '';
@@ -244,7 +246,9 @@ export function Lightbox({
         <div className="flex items-center justify-center gap-2 px-4 pb-safe overflow-x-auto no-scrollbar shrink-0">
           {items.map((item, i) => {
             const thumbSrc = sanitizeMediaSrc(
-              item.blobKey && resolvedUrls[item.blobKey]
+              item.mediaId && resolvedUrls[item.mediaId]
+                ? resolvedUrls[item.mediaId]
+                : item.blobKey && resolvedUrls[item.blobKey]
                 ? resolvedUrls[item.blobKey]
                 : item.src,
             );

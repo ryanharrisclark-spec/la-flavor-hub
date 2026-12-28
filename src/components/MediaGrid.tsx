@@ -10,6 +10,9 @@ interface MediaGridProps {
 }
 
 function getItemSrc(item: MediaItem, resolvedUrls: Record<string, string>): string {
+  if (item.mediaId && resolvedUrls[item.mediaId]) {
+    return sanitizeMediaSrc(resolvedUrls[item.mediaId]);
+  }
   if (item.blobKey && resolvedUrls[item.blobKey]) {
     return sanitizeMediaSrc(resolvedUrls[item.blobKey]);
   }

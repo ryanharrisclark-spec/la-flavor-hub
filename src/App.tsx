@@ -26,6 +26,7 @@ import {
 } from './lib/db';
 import {
   applyVisitorReactionCloud,
+  fetchCloudMediaAsBlob,
   subscribeChannelAndPosts,
 } from './lib/cloudStore';
 import { auth, checkIsAdminUser, formatFriendlyFirebaseError } from './lib/firebase';
@@ -94,35 +95,63 @@ export default function App() {
     lastTime: 0,
   });
 
-  // Resolve IndexedDB / in-memory media blobs to browser object URLs
+  // Resolve cloud Firestore mediaIds & local IndexedDB blobKeys to browser object URLs
   const refreshBlobUrls = useCallback(async (state: ChannelState) => {
-    const neededKeys = new Set<string>();
-    if (state.channel.avatarBlobKey) neededKeys.add(state.channel.avatarBlobKey);
+    const neededLocalKeys = new Set<string>();
+    const neededCloudItems = new Map<string, number | undefined>();
+
+    if (state.channel.avatarMediaId) {
+      neededCloudItems.set(state.channel.avatarMediaId, 0);
+    } else if (state.channel.avatarBlobKey) {
+      neededLocalKeys.add(state.channel.avatarBlobKey);
+    }
+
     for (const post of state.posts) {
       for (const m of post.media) {
-        if (m.blobKey) neededKeys.add(m.blobKey);
+        if (m.mediaId) {
+          neededCloudItems.set(m.mediaId, m.chunkCount);
+        } else if (m.blobKey) {
+          neededLocalKeys.add(m.blobKey);
+        }
       }
     }
 
     const cache = objectUrlsRef.current;
 
     for (const [key, url] of cache.entries()) {
-      if (!neededKeys.has(key)) {
+      if (!neededLocalKeys.has(key) && !neededCloudItems.has(key)) {
         URL.revokeObjectURL(url);
         cache.delete(key);
       }
     }
 
-    for (const key of neededKeys) {
+    let changed = false;
+
+    for (const key of neededLocalKeys) {
       if (!cache.has(key)) {
         const blob = await getMediaBlob(key);
         if (blob) {
           cache.set(key, URL.createObjectURL(blob));
+          changed = true;
         }
       }
     }
 
-    setResolvedUrls(Object.fromEntries(cache.entries()));
+    for (const [mediaId, chunkCount] of neededCloudItems.entries()) {
+      if (!cache.has(mediaId)) {
+        const blob = await fetchCloudMediaAsBlob(mediaId, chunkCount);
+        if (blob) {
+          cache.set(mediaId, URL.createObjectURL(blob));
+          changed = true;
+        }
+      }
+    }
+
+    if (changed || Object.keys(cache).length === 0) {
+      setResolvedUrls(Object.fromEntries(cache.entries()));
+    } else {
+      setResolvedUrls(Object.fromEntries(cache.entries()));
+    }
   }, []);
 
   // Track Firebase Auth readiness & admin role for the hidden dashboard
@@ -519,7 +548,9 @@ export default function App() {
 
   const { channel, settings } = channelState;
   const avatarSrc = sanitizeMediaSrc(
-    channel.avatarBlobKey && resolvedUrls[channel.avatarBlobKey]
+    channel.avatarMediaId && resolvedUrls[channel.avatarMediaId]
+      ? resolvedUrls[channel.avatarMediaId]
+      : channel.avatarBlobKey && resolvedUrls[channel.avatarBlobKey]
       ? resolvedUrls[channel.avatarBlobKey]
       : channel.avatarSrc,
   );

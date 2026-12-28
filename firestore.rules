@@ -115,13 +115,14 @@ service cloud.firestore {
           'updatedAt', 'updatedBy'
         ]) &&
         data.keys().hasOnly([
-          'name', 'avatarSrc', 'avatarStoragePath', 'description', 'subscribers',
+          'name', 'avatarSrc', 'avatarStoragePath', 'avatarMediaId', 'description', 'subscribers',
           'telegramUrl', 'verified', 'reactionsEnabled', 'seeded',
           'updatedAt', 'updatedBy'
         ]) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
         data.avatarSrc is string && data.avatarSrc.size() <= 2048 && isSafeUrlOrPath(data.avatarSrc) &&
         (!('avatarStoragePath' in data) || (data.avatarStoragePath is string && data.avatarStoragePath.size() <= 512)) &&
+        (!('avatarMediaId' in data) || (data.avatarMediaId is string && isValidId(data.avatarMediaId))) &&
         data.description is string && data.description.size() <= 1000 &&
         data.subscribers is int && data.subscribers >= 0 && data.subscribers <= 1000000000 &&
         data.telegramUrl is string && data.telegramUrl.size() >= 1 && data.telegramUrl.size() <= 500 && data.telegramUrl.matches('^https?://.+') &&
@@ -150,6 +151,30 @@ service cloud.firestore {
         data.createdAt is timestamp &&
         data.updatedAt is timestamp &&
         data.updatedBy is string && isValidId(data.updatedBy);
+    }
+
+    function isValidMediaDoc(data) {
+      return data.keys().hasAll([
+          'type', 'mimeType', 'name', 'data', 'chunkCount', 'createdAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'type', 'mimeType', 'name', 'data', 'chunkCount', 'createdAt', 'createdBy'
+        ]) &&
+        (data.type == 'image' || data.type == 'video') &&
+        data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 128 &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 255 &&
+        data.data is string && data.data.size() <= 850000 &&
+        data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 12 &&
+        data.createdAt is timestamp &&
+        data.createdBy is string && isValidId(data.createdBy);
+    }
+
+    function isValidMediaChunk(data) {
+      return data.keys().hasAll(['index', 'data', 'createdBy']) &&
+        data.keys().hasOnly(['index', 'data', 'createdBy']) &&
+        data.index is int && data.index >= 0 && data.index <= 11 &&
+        data.data is string && data.data.size() >= 1 && data.data.size() <= 850000 &&
+        data.createdBy is string && isValidId(data.createdBy);
     }
 
     function reactionsAreEnabled() {
@@ -187,7 +212,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         incoming().updatedBy == request.auth.uid &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'avatarSrc', 'avatarStoragePath', 'description',
+          'name', 'avatarSrc', 'avatarStoragePath', 'avatarMediaId', 'description',
           'subscribers', 'telegramUrl', 'verified', 'reactionsEnabled',
           'seeded', 'updatedAt', 'updatedBy'
         ]);
@@ -241,6 +266,41 @@ service cloud.firestore {
       );
 
       allow delete: if isAdmin() && isValidId(postId);
+    }
+
+    // ---- Free Cloud Media Store (Compressed Images & Chunked Short Videos) ----
+    match /media/{mediaId} {
+      allow get: if isValidId(mediaId);
+      allow list: if false;
+
+      allow create: if isAdmin() &&
+        isValidId(mediaId) &&
+        isValidMediaDoc(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().createdBy == request.auth.uid;
+
+      allow update: if isAdmin() &&
+        isValidId(mediaId) &&
+        isValidMediaDoc(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdBy == request.auth.uid;
+
+      allow delete: if isAdmin() && isValidId(mediaId);
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(mediaId) && isValidId(chunkId);
+        allow list: if false;
+
+        allow create: if isAdmin() &&
+          isValidId(mediaId) &&
+          isValidId(chunkId) &&
+          isValidMediaChunk(incoming()) &&
+          incoming().createdBy == request.auth.uid &&
+          exists(/databases/$(database)/documents/media/$(mediaId));
+
+        allow update: if false;
+        allow delete: if isAdmin() && isValidId(mediaId) && isValidId(chunkId);
+      }
     }
   }
 }

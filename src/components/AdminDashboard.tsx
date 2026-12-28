@@ -50,7 +50,8 @@ import {
   importFullBackup,
 } from '../lib/db';
 import {
-  deleteMediaFromCloud,
+  FREE_MAX_VIDEO_BYTES,
+  deleteCloudMedia,
   deletePostCloud,
   saveChannelCloud,
   savePostCloud,
@@ -161,6 +162,7 @@ export function AdminDashboard({
   const [uploadProgressText, setUploadProgressText] = useState<string>('');
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [syncingAuth, setSyncingAuth] = useState(false);
+  const [mediaUrlInput, setMediaUrlInput] = useState('');
 
   // Settings / Backup state
   const [settingsForm, setSettingsForm] = useState<ChannelSettings>(state.settings);
@@ -173,7 +175,11 @@ export function AdminDashboard({
   }, [state.channel, state.settings, channelDirty]);
 
   const avatarPreview = sanitizeMediaSrc(
-    channelForm.avatarBlobKey && previewUrls[channelForm.avatarBlobKey]
+    channelForm.avatarMediaId && previewUrls[channelForm.avatarMediaId]
+      ? previewUrls[channelForm.avatarMediaId]
+      : channelForm.avatarMediaId && resolvedUrls[channelForm.avatarMediaId]
+      ? resolvedUrls[channelForm.avatarMediaId]
+      : channelForm.avatarBlobKey && previewUrls[channelForm.avatarBlobKey]
       ? previewUrls[channelForm.avatarBlobKey]
       : channelForm.avatarBlobKey && resolvedUrls[channelForm.avatarBlobKey]
       ? resolvedUrls[channelForm.avatarBlobKey]
@@ -282,19 +288,63 @@ export function AdminDashboard({
   };
 
   const getMediaSrc = (item: MediaItem) => {
+    if (item.mediaId && previewUrls[item.mediaId]) return previewUrls[item.mediaId];
+    if (item.mediaId && resolvedUrls[item.mediaId]) return resolvedUrls[item.mediaId];
     if (item.blobKey && previewUrls[item.blobKey]) return previewUrls[item.blobKey];
     if (item.blobKey && resolvedUrls[item.blobKey]) return resolvedUrls[item.blobKey];
     return sanitizeMediaSrc(item.src);
   };
 
+  const handleAddMediaUrl = () => {
+    if (!draft) return;
+    const raw = mediaUrlInput.trim();
+    if (!raw) return;
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new Error('Link must start with https:// or http://');
+      }
+    } catch {
+      setNotice({ kind: 'error', text: 'Please paste a valid https:// image or video link.' });
+      return;
+    }
+
+    const lower = parsed.pathname.toLowerCase();
+    const isVideo = /\.(mp4|webm|mov|m4v|ogv|ogg|mkv)$/i.test(lower);
+    const name = parsed.pathname.split('/').pop() || (isVideo ? 'video.mp4' : 'image.jpg');
+
+    setDraft((prev) =>
+      prev
+        ? {
+            ...prev,
+            media: [
+              ...prev.media,
+              {
+                id: createId('media'),
+                type: isVideo ? 'video' : 'image',
+                src: parsed.toString(),
+                mimeType: isVideo ? 'video/mp4' : 'image/jpeg',
+                name,
+              },
+            ],
+          }
+        : prev,
+    );
+    setMediaUrlInput('');
+    setNotice({ kind: 'ok', text: `Attached ${isVideo ? 'video' : 'image'} link.` });
+  };
+
   const handleFilesSelected = async (files: FileList | File[]) => {
     if (!draft) return;
-    if (!requireCloudAdmin()) return;
+    const uid = requireCloudAdmin();
+    if (!uid) return;
 
     const fileArray = Array.from(files);
     if (fileArray.length === 0) return;
 
     const added: MediaItem[] = [];
+    const newPreviews: Record<string, string> = {};
     const errors: string[] = [];
 
     setBusy(true);
@@ -305,6 +355,12 @@ export function AdminDashboard({
         const detected = detectMediaFileInfo(file);
         if (!detected) {
           errors.push(`"${file.name}" is not a supported image or video.`);
+          continue;
+        }
+        if (detected.type === 'video' && file.size > FREE_MAX_VIDEO_BYTES) {
+          errors.push(
+            `"${file.name}" is ${formatBytes(file.size)} (free direct video upload max is 5 MB). Trim it shorter or paste a link below.`,
+          );
           continue;
         }
         if (file.size > MAX_MEDIA_FILE_BYTES) {
@@ -319,22 +375,29 @@ export function AdminDashboard({
           folder: 'posts',
           fileName: file.name,
           mimeType: detected.mimeType,
+          type: detected.type,
+          uid,
           onProgress: (pct) => {
             setUploadProgressText(`Uploading ${i + 1}/${fileArray.length}: ${file.name} (${pct}%)`);
           },
         });
 
+        newPreviews[uploaded.mediaId] = uploaded.previewUrl;
         added.push({
           id: createId('media'),
           type: detected.type,
-          src: uploaded.url,
-          storagePath: uploaded.storagePath,
-          mimeType: detected.mimeType,
+          src: '',
+          mediaId: uploaded.mediaId,
+          chunkCount: uploaded.chunkCount,
+          mimeType: uploaded.mimeType,
           name: file.name,
-          size: file.size,
+          size: uploaded.size,
         });
       }
 
+      if (Object.keys(newPreviews).length > 0) {
+        setPreviewUrls((prev) => ({ ...prev, ...newPreviews }));
+      }
       if (added.length > 0) {
         setDraft((prev) => (prev ? { ...prev, media: [...prev.media, ...added] } : prev));
         setNotice({
@@ -342,7 +405,7 @@ export function AdminDashboard({
           text:
             errors.length > 0
               ? `Uploaded ${added.length} file${added.length === 1 ? '' : 's'} online. Skipped: ${errors[0]}`
-              : `Uploaded ${added.length} file${added.length === 1 ? '' : 's'} to cloud storage.`,
+              : `Uploaded ${added.length} file${added.length === 1 ? '' : 's'} online (free cloud sync).`,
         });
       } else if (errors.length > 0) {
         setNotice({ kind: 'error', text: errors.join(' ') });
@@ -517,13 +580,17 @@ export function AdminDashboard({
         uploadMime = uploadBlob.type || detected.mimeType;
       }
 
-      const oldStoragePath = state.channel.avatarStoragePath;
+      const oldMediaId = state.channel.avatarMediaId;
       const uploaded = await uploadMediaToCloud(uploadBlob, {
         folder: 'avatars',
         fileName: file.name || 'avatar.jpg',
         mimeType: uploadMime,
+        type: 'image',
+        uid,
         onProgress: (pct) => setUploadProgressText(`Uploading profile photo (${pct}%)`),
       });
+
+      setPreviewUrls((prev) => ({ ...prev, [uploaded.mediaId]: uploaded.previewUrl }));
 
       const updatedChannel: ChannelInfo = {
         ...state.channel,
@@ -531,14 +598,15 @@ export function AdminDashboard({
         description: channelForm.description,
         subscribers: Math.max(0, Math.floor(Number(channelForm.subscribers ?? state.channel.subscribers))),
         telegramUrl: channelForm.telegramUrl.trim() || state.channel.telegramUrl,
-        avatarSrc: uploaded.url,
-        avatarStoragePath: uploaded.storagePath,
+        avatarSrc: '',
+        avatarMediaId: uploaded.mediaId,
+        avatarStoragePath: undefined,
         avatarBlobKey: undefined,
       };
 
       await saveChannelCloud(updatedChannel, settingsForm, uid, hasCloudChannelDoc);
-      if (oldStoragePath && oldStoragePath !== uploaded.storagePath) {
-        void deleteMediaFromCloud(oldStoragePath);
+      if (oldMediaId && oldMediaId !== uploaded.mediaId) {
+        void deleteCloudMedia(oldMediaId, 0);
       }
 
       setChannelForm(updatedChannel);
@@ -986,7 +1054,7 @@ export function AdminDashboard({
                       Photos &amp; Videos
                     </label>
                     <span className="text-xs text-[var(--tg-text-muted)]">
-                      Unlimited files · Max 20 MB each
+                      Unlimited photos · Videos ≤ 5 MB (or paste link)
                     </span>
                   </div>
 
@@ -1032,13 +1100,37 @@ export function AdminDashboard({
                         : 'Drop photos or videos here'}
                     </p>
                     <p className="text-xs text-[var(--tg-text-muted)] mb-3">
-                      Stored online in cloud storage for every device · Telegram-style album
+                      Synced free online across every device · Photos auto-compressed for instant loading
                     </p>
                     <span className="inline-flex items-center gap-2 h-9 px-4 rounded-xl bg-[var(--tg-accent)] hover:bg-[var(--tg-accent-hover)] text-white text-xs font-semibold transition-colors">
                       <Upload className="w-3.5 h-3.5" />
                       {uploadingMedia ? 'Uploading…' : 'Choose Files'}
                     </span>
                   </label>
+
+                  {/* Optional paste link for large videos or external images */}
+                  <div className="mt-3 flex items-center gap-2">
+                    <input
+                      type="url"
+                      value={mediaUrlInput}
+                      onChange={(e) => setMediaUrlInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddMediaUrl();
+                        }
+                      }}
+                      placeholder="Or paste an https:// photo or video link (great for large videos)"
+                      className="flex-1 h-10 px-3 rounded-xl bg-[var(--tg-surface-subtle)] border border-[var(--tg-border)] text-xs sm:text-sm text-[var(--tg-text)] placeholder:text-[var(--tg-text-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--tg-accent)]"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddMediaUrl}
+                      className="h-10 px-3.5 rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface-subtle)] hover:bg-[var(--tg-accent-soft)] hover:text-[var(--tg-accent)] text-xs font-semibold text-[var(--tg-text)] cursor-pointer whitespace-nowrap"
+                    >
+                      Add Link
+                    </button>
+                  </div>
 
                   {/* Attached media list */}
                   {draft.media.length > 0 && (
@@ -1459,6 +1551,7 @@ export function AdminDashboard({
                           const updatedChannel: ChannelInfo = {
                             ...channelForm,
                             avatarSrc: DEFAULT_AVATAR_URL,
+                            avatarMediaId: undefined,
                             avatarStoragePath: undefined,
                             avatarBlobKey: undefined,
                           };

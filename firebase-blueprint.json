@@ -21,7 +21,14 @@
           "type": "string",
           "minLength": 0,
           "maxLength": 512,
-          "description": "Firebase Storage path for uploaded channel profile image."
+          "description": "Legacy Firebase Storage path for uploaded channel profile image."
+        },
+        "avatarMediaId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Reference ID in /media/{mediaId} for the free cloud-synced channel avatar."
         },
         "description": {
           "type": "string",
@@ -79,7 +86,7 @@
     },
     "PostDoc": {
       "title": "PostDoc",
-      "description": "A single channel feed post with text, cloud media URLs, views, reactions, and pin status.",
+      "description": "A single channel feed post with text, cloud media URLs or mediaIds, views, reactions, and pin status.",
       "type": "object",
       "properties": {
         "text": {
@@ -141,6 +148,86 @@
         "updatedBy"
       ]
     },
+    "MediaDoc": {
+      "title": "MediaDoc",
+      "description": "Free cloud-stored compressed image or chunked short video descriptor stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["image", "video"],
+          "description": "Media kind."
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "MIME type."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "description": "Original filename."
+        },
+        "data": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 850000,
+          "description": "Base64 data URL for single-doc images (empty when chunkCount > 0)."
+        },
+        "chunkCount": {
+          "type": "integer",
+          "description": "Number of chunks in /media/{mediaId}/chunks (0 for single-doc images)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server upload timestamp."
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the admin who uploaded this media."
+        }
+      },
+      "required": [
+        "type",
+        "mimeType",
+        "name",
+        "data",
+        "chunkCount",
+        "createdAt",
+        "createdBy"
+      ]
+    },
+    "MediaChunkDoc": {
+      "title": "MediaChunkDoc",
+      "description": "Single base64 chunk of a short cloud-hosted video (<= 5 MB total).",
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "integer",
+          "description": "Zero-based chunk order index."
+        },
+        "data": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 850000,
+          "description": "Base64 slice of the video file."
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the admin who uploaded this chunk."
+        }
+      },
+      "required": ["index", "data", "createdBy"]
+    },
     "AdminDoc": {
       "title": "AdminDoc",
       "description": "Admin role marker document keyed by Firebase Auth UID.",
@@ -163,6 +250,14 @@
     "/posts/{postId}": {
       "schema": { "$ref": "PostDoc" },
       "description": "Public chronological channel posts synced in real time across all devices."
+    },
+    "/media/{mediaId}": {
+      "schema": { "$ref": "MediaDoc" },
+      "description": "Compressed images and short video metadata stored directly in Firestore without requiring Blaze Storage."
+    },
+    "/media/{mediaId}/chunks/{chunkId}": {
+      "schema": { "$ref": "MediaChunkDoc" },
+      "description": "Ordered base64 chunks for short cloud-synced videos."
     },
     "/admins/{userId}": {
       "schema": { "$ref": "AdminDoc" },

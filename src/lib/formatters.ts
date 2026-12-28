@@ -227,3 +227,105 @@ export function createAvatarDataUrl(file: File, mimeType: string): Promise<strin
     img.src = objUrl;
   });
 }
+
+/**
+ * Resizes and compresses any image so its base64 data URL fits comfortably
+ * inside a single free Firestore document (<= maxChars, default 720 KB).
+ * Preserves small animated GIFs directly when they already fit.
+ */
+export function compressImageForCloud(
+  file: Blob,
+  mimeType: string,
+  opts?: { maxDimension?: number; maxChars?: number },
+): Promise<{ dataUrl: string; mimeType: string }> {
+  const maxDimension = opts?.maxDimension ?? 1280;
+  const maxChars = opts?.maxChars ?? 720_000;
+
+  return new Promise((resolve, reject) => {
+    const readAsDataUrl = (blob: Blob) =>
+      new Promise<string>((res, rej) => {
+        const reader = new FileReader();
+        reader.onload = () => res(String(reader.result || ''));
+        reader.onerror = () => rej(reader.error || new Error('Could not read image.'));
+        reader.readAsDataURL(blob);
+      });
+
+    // Keep animated GIFs intact if small enough
+    if (mimeType === 'image/gif' && file.size <= Math.floor(maxChars * 0.72)) {
+      readAsDataUrl(file)
+        .then((dataUrl) => resolve({ dataUrl, mimeType: 'image/gif' }))
+        .catch(reject);
+      return;
+    }
+
+    const objUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const attempts = [
+          { dim: maxDimension, q: 0.82 },
+          { dim: Math.min(maxDimension, 1080), q: 0.74 },
+          { dim: Math.min(maxDimension, 900), q: 0.66 },
+          { dim: Math.min(maxDimension, 720), q: 0.56 },
+          { dim: Math.min(maxDimension, 540), q: 0.48 },
+        ];
+
+        for (const attempt of attempts) {
+          const scale = Math.min(1, attempt.dim / Math.max(img.width || 1, img.height || 1));
+          const width = Math.max(1, Math.round((img.width || attempt.dim) * scale));
+          const height = Math.max(1, Math.round((img.height || attempt.dim) * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            URL.revokeObjectURL(objUrl);
+            reject(new Error('Could not process image on this device.'));
+            return;
+          }
+          // Fill white behind transparent images converted to JPEG
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, width, height);
+          ctx.drawImage(img, 0, 0, width, height);
+
+          const dataUrl = canvas.toDataURL('image/jpeg', attempt.q);
+          if (dataUrl.length <= maxChars) {
+            URL.revokeObjectURL(objUrl);
+            resolve({ dataUrl, mimeType: 'image/jpeg' });
+            return;
+          }
+        }
+
+        // Last resort compact output
+        const finalScale = Math.min(1, 420 / Math.max(img.width || 1, img.height || 1));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round((img.width || 420) * finalScale));
+        canvas.height = Math.max(1, Math.round((img.height || 420) * finalScale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(objUrl);
+          reject(new Error('Could not compress image.'));
+          return;
+        }
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const finalUrl = canvas.toDataURL('image/jpeg', 0.42);
+        URL.revokeObjectURL(objUrl);
+        if (finalUrl.length <= 830_000) {
+          resolve({ dataUrl: finalUrl, mimeType: 'image/jpeg' });
+        } else {
+          reject(new Error('Image is still too large after compression.'));
+        }
+      } catch (err) {
+        URL.revokeObjectURL(objUrl);
+        reject(err instanceof Error ? err : new Error('Could not process image.'));
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objUrl);
+      reject(new Error('Could not decode this image file.'));
+    };
+    img.src = objUrl;
+  });
+}

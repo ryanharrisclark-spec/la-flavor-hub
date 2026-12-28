@@ -2,6 +2,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   limit,
   onSnapshot,
   orderBy,
@@ -14,12 +15,6 @@ import {
   type FieldValue,
   type Timestamp,
 } from 'firebase/firestore';
-import {
-  deleteObject,
-  getDownloadURL,
-  ref,
-  uploadBytesResumable,
-} from 'firebase/storage';
 import {
   ALLOWED_REACTIONS,
   type ChannelInfo,
@@ -34,19 +29,25 @@ import {
   OperationType,
   db,
   handleFirestoreError,
-  storage,
 } from './firebase';
-import { getMediaBlob, saveChannelState } from './db';
+import { getMediaBlob, saveChannelState, saveMediaBlob } from './db';
+import { compressImageForCloud, createId } from './formatters';
 import { createSeedState } from './seedData';
 
 const CHANNEL_COLLECTION = 'channel';
 const CHANNEL_DOC_ID = 'main';
 const POSTS_COLLECTION = 'posts';
+const MEDIA_COLLECTION = 'media';
+const CHUNKS_SUBCOLLECTION = 'chunks';
 const MAX_POSTS_QUERY = 200;
+
+export const FREE_MAX_VIDEO_BYTES = 5 * 1024 * 1024; // 5 MB direct free cloud video limit
+const VIDEO_CHUNK_CHARS = 600_000; // ~450 KB binary per Firestore chunk doc (safe under 1 MiB)
 
 interface FirestoreChannelData {
   name: string;
   avatarSrc: string;
+  avatarMediaId?: string;
   avatarStoragePath?: string;
   description: string;
   subscribers: number;
@@ -64,6 +65,8 @@ interface FirestorePostData {
     id: string;
     type: 'image' | 'video';
     src: string;
+    mediaId?: string;
+    chunkCount?: number;
     storagePath?: string;
     mimeType: string;
     name: string;
@@ -76,6 +79,16 @@ interface FirestorePostData {
   createdAt: FieldValue | Timestamp;
   updatedAt: FieldValue | Timestamp;
   updatedBy: string;
+}
+
+interface FirestoreMediaDoc {
+  type: 'image' | 'video';
+  mimeType: string;
+  name: string;
+  data: string;
+  chunkCount: number;
+  createdAt: FieldValue | Timestamp;
+  createdBy: string;
 }
 
 export interface CloudSyncSnapshot {
@@ -128,6 +141,12 @@ function sanitizeMediaForFirestore(items: MediaItem[]): FirestorePostData['media
         mimeType: String(item.mimeType || (item.type === 'video' ? 'video/mp4' : 'image/jpeg')).slice(0, 128),
         name: String(item.name || 'media').slice(0, 255),
       };
+      if (item.mediaId) {
+        clean.mediaId = String(item.mediaId).replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+      }
+      if (typeof item.chunkCount === 'number' && Number.isFinite(item.chunkCount) && item.chunkCount >= 0) {
+        clean.chunkCount = Math.floor(item.chunkCount);
+      }
       if (item.storagePath) {
         clean.storagePath = String(item.storagePath).slice(0, 512);
       }
@@ -136,7 +155,7 @@ function sanitizeMediaForFirestore(items: MediaItem[]): FirestorePostData['media
       }
       return clean;
     })
-    .filter((item) => item.src.length > 0);
+    .filter((item) => item.src.length > 0 || Boolean(item.mediaId));
 }
 
 function buildChannelPayload(
@@ -161,6 +180,9 @@ function buildChannelPayload(
     updatedAt: serverTimestamp(),
     updatedBy: uid,
   };
+  if (channel.avatarMediaId) {
+    payload.avatarMediaId = channel.avatarMediaId.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+  }
   if (channel.avatarStoragePath) {
     payload.avatarStoragePath = channel.avatarStoragePath.slice(0, 512);
   }
@@ -183,6 +205,34 @@ function buildPostPayload(
     updatedAt: serverTimestamp(),
     updatedBy: uid,
   };
+}
+
+function blobToBase64Raw(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error || new Error('Could not read video file.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function base64ToBlob(base64: string, mimeType: string): Blob {
+  const binary = atob(base64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeType });
+}
+
+async function dataUrlToBlobSafe(dataUrl: string): Promise<Blob> {
+  const res = await fetch(dataUrl);
+  return res.blob();
 }
 
 /**
@@ -231,6 +281,8 @@ export function subscribeChannelAndPosts(
           name: typeof data.name === 'string' && data.name.trim() ? data.name : seed.channel.name,
           avatarSrc:
             typeof data.avatarSrc === 'string' ? data.avatarSrc : seed.channel.avatarSrc,
+          avatarMediaId:
+            typeof data.avatarMediaId === 'string' ? data.avatarMediaId : undefined,
           avatarStoragePath:
             typeof data.avatarStoragePath === 'string' ? data.avatarStoragePath : undefined,
           description:
@@ -288,6 +340,8 @@ export function subscribeChannelAndPosts(
                 id: String(m.id),
                 type: m.type === 'video' ? 'video' : 'image',
                 src: typeof m.src === 'string' ? m.src : '',
+                mediaId: typeof m.mediaId === 'string' ? m.mediaId : undefined,
+                chunkCount: typeof m.chunkCount === 'number' ? m.chunkCount : undefined,
                 storagePath:
                   typeof m.storagePath === 'string' ? m.storagePath : undefined,
                 mimeType: typeof m.mimeType === 'string' ? m.mimeType : 'image/jpeg',
@@ -305,7 +359,6 @@ export function subscribeChannelAndPosts(
           pinned: Boolean(data.pinned),
         };
       });
-      // Cache createdAt metadata on global helper lookup so updates preserve immutability
       cachedPostCreatedAt = createdAtMap;
       emitIfReady();
     },
@@ -328,57 +381,182 @@ export function subscribeChannelAndPosts(
 
 let cachedPostCreatedAt: Map<string, Timestamp> = new Map();
 
+/**
+ * Uploads photos (auto-compressed) or short videos (<= 5 MB, chunked) directly
+ * into the FREE Firestore /media/{mediaId} collection — zero Firebase Storage
+ * bucket or credit card required!
+ * Also caches locally in IndexedDB for instant previews and low quota usage.
+ */
 export async function uploadMediaToCloud(
   file: Blob,
   opts: {
     folder: 'posts' | 'avatars';
     fileName: string;
     mimeType: string;
+    type: 'image' | 'video';
+    uid: string;
     onProgress?: (pct: number) => void;
   },
-): Promise<{ url: string; storagePath: string }> {
-  const safeBase = opts.fileName
-    .toLowerCase()
-    .replace(/[^a-z0-9.\-_]/g, '_')
-    .replace(/_+/g, '_')
-    .slice(0, 80);
-  const storagePath = `channel/${opts.folder}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${safeBase}`;
-  const storageRef = ref(storage, storagePath);
+): Promise<{
+  mediaId: string;
+  previewUrl: string;
+  mimeType: string;
+  chunkCount: number;
+  size: number;
+}> {
+  const mediaId = createId(opts.folder === 'avatars' ? 'av' : 'med');
+  const safeName = (opts.fileName || 'media').slice(0, 255);
 
-  return new Promise((resolve, reject) => {
-    const task = uploadBytesResumable(storageRef, file, {
-      contentType: opts.mimeType,
-      cacheControl: 'public,max-age=31536000',
+  if (opts.type === 'image') {
+    opts.onProgress?.(20);
+    const compressed = await compressImageForCloud(file, opts.mimeType, {
+      maxDimension: opts.folder === 'avatars' ? 420 : 1280,
+      maxChars: opts.folder === 'avatars' ? 180_000 : 720_000,
     });
+    opts.onProgress?.(60);
 
-    task.on(
-      'state_changed',
-      (snap) => {
-        if (opts.onProgress && snap.totalBytes > 0) {
-          opts.onProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100));
-        }
-      },
-      (err) => {
-        reject(err);
-      },
-      async () => {
-        try {
-          const url = await getDownloadURL(task.snapshot.ref);
-          resolve({ url, storagePath });
-        } catch (err) {
-          reject(err);
-        }
-      },
+    const payload: FirestoreMediaDoc = {
+      type: 'image',
+      mimeType: compressed.mimeType,
+      name: safeName,
+      data: compressed.dataUrl,
+      chunkCount: 0,
+      createdAt: serverTimestamp(),
+      createdBy: opts.uid,
+    };
+
+    try {
+      await setDoc(doc(db, MEDIA_COLLECTION, mediaId), payload);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, `${MEDIA_COLLECTION}/${mediaId}`);
+    }
+
+    const blob = await dataUrlToBlobSafe(compressed.dataUrl);
+    await saveMediaBlob(mediaId, blob, { mimeType: compressed.mimeType, name: safeName });
+    opts.onProgress?.(100);
+    return {
+      mediaId,
+      previewUrl: URL.createObjectURL(blob),
+      mimeType: compressed.mimeType,
+      chunkCount: 0,
+      size: blob.size,
+    };
+  }
+
+  // Video upload (chunked, <= 5 MB free tier limit)
+  if (file.size > FREE_MAX_VIDEO_BYTES) {
+    throw new Error(
+      `Videos uploaded directly must be 5 MB or smaller on the free plan. For larger videos, trim it shorter or paste a direct video link below.`,
     );
-  });
+  }
+
+  opts.onProgress?.(10);
+  const rawBase64 = await blobToBase64Raw(file);
+  const chunks: string[] = [];
+  for (let i = 0; i < rawBase64.length; i += VIDEO_CHUNK_CHARS) {
+    chunks.push(rawBase64.slice(i, i + VIDEO_CHUNK_CHARS));
+  }
+  if (chunks.length > 12) {
+    throw new Error('This video is too large for free direct upload (max 5 MB).');
+  }
+
+  const headerPayload: FirestoreMediaDoc = {
+    type: 'video',
+    mimeType: opts.mimeType || 'video/mp4',
+    name: safeName,
+    data: '',
+    chunkCount: chunks.length,
+    createdAt: serverTimestamp(),
+    createdBy: opts.uid,
+  };
+
+  try {
+    await setDoc(doc(db, MEDIA_COLLECTION, mediaId), headerPayload);
+    for (let idx = 0; idx < chunks.length; idx++) {
+      const chunkId = `chunk_${idx}`;
+      await setDoc(doc(db, MEDIA_COLLECTION, mediaId, CHUNKS_SUBCOLLECTION, chunkId), {
+        index: idx,
+        data: chunks[idx],
+        createdBy: opts.uid,
+      });
+      opts.onProgress?.(Math.min(95, Math.round(((idx + 1) / chunks.length) * 85) + 10));
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `${MEDIA_COLLECTION}/${mediaId}`);
+  }
+
+  await saveMediaBlob(mediaId, file, { mimeType: opts.mimeType || 'video/mp4', name: safeName });
+  opts.onProgress?.(100);
+  return {
+    mediaId,
+    previewUrl: URL.createObjectURL(file),
+    mimeType: opts.mimeType || 'video/mp4',
+    chunkCount: chunks.length,
+    size: file.size,
+  };
 }
 
-export async function deleteMediaFromCloud(storagePath?: string): Promise<void> {
-  if (!storagePath) return;
+/**
+ * Fetches a cloud media item from local IndexedDB cache first, then Firestore /media/{mediaId}
+ * if missing locally, caching it so repeat views consume zero Firestore reads.
+ */
+export async function fetchCloudMediaAsBlob(
+  mediaId: string,
+  expectedChunkCount?: number,
+): Promise<Blob | null> {
+  const cached = await getMediaBlob(mediaId);
+  if (cached) return cached;
+
   try {
-    await deleteObject(ref(storage, storagePath));
+    const snap = await getDoc(doc(db, MEDIA_COLLECTION, mediaId));
+    if (!snap.exists()) return null;
+    const data = snap.data() as Partial<FirestoreMediaDoc>;
+
+    if (data.data && data.data.startsWith('data:')) {
+      const blob = await dataUrlToBlobSafe(data.data);
+      await saveMediaBlob(mediaId, blob, {
+        mimeType: data.mimeType || blob.type || 'image/jpeg',
+        name: data.name || mediaId,
+      });
+      return blob;
+    }
+
+    const totalChunks = Math.max(0, Math.floor(data.chunkCount ?? expectedChunkCount ?? 0));
+    if (totalChunks > 0) {
+      const parts: string[] = [];
+      for (let i = 0; i < totalChunks; i++) {
+        const chunkSnap = await getDoc(
+          doc(db, MEDIA_COLLECTION, mediaId, CHUNKS_SUBCOLLECTION, `chunk_${i}`),
+        );
+        if (!chunkSnap.exists()) return null;
+        const cData = chunkSnap.data() as { data?: string };
+        if (typeof cData.data !== 'string') return null;
+        parts.push(cData.data);
+      }
+      const combinedBlob = base64ToBlob(parts.join(''), data.mimeType || 'video/mp4');
+      await saveMediaBlob(mediaId, combinedBlob, {
+        mimeType: data.mimeType || 'video/mp4',
+        name: data.name || mediaId,
+      });
+      return combinedBlob;
+    }
+
+    return null;
+  } catch (error) {
+    console.error('Failed to fetch cloud media:', mediaId, error);
+    return null;
+  }
+}
+
+export async function deleteCloudMedia(mediaId?: string, chunkCount = 0): Promise<void> {
+  if (!mediaId) return;
+  try {
+    for (let i = 0; i < Math.min(12, Math.max(0, chunkCount)); i++) {
+      await deleteDoc(doc(db, MEDIA_COLLECTION, mediaId, CHUNKS_SUBCOLLECTION, `chunk_${i}`));
+    }
+    await deleteDoc(doc(db, MEDIA_COLLECTION, mediaId));
   } catch {
-    // Best-effort cleanup; ignore missing files
+    // Best-effort cleanup; ignore missing docs
   }
 }
 
@@ -397,7 +575,6 @@ export async function saveChannelCloud(
       await setDoc(doc(db, CHANNEL_COLLECTION, CHANNEL_DOC_ID), payload);
     }
   } catch (error) {
-    // Fallback to setDoc if update raced before create
     try {
       await setDoc(doc(db, CHANNEL_COLLECTION, CHANNEL_DOC_ID), payload);
     } catch (innerError) {
@@ -431,7 +608,6 @@ export async function savePostCloud(
       });
     }
 
-    // If pinning this post, unpin any previously pinned post atomically
     if (post.pinned) {
       for (const other of allCurrentPosts) {
         if (other.id !== cleanId && other.pinned) {
@@ -489,8 +665,8 @@ export async function deletePostCloud(post: Post): Promise<void> {
   try {
     await deleteDoc(doc(db, POSTS_COLLECTION, post.id));
     for (const m of post.media) {
-      if (m.storagePath) {
-        void deleteMediaFromCloud(m.storagePath);
+      if (m.mediaId) {
+        void deleteCloudMedia(m.mediaId, m.chunkCount ?? 0);
       }
     }
   } catch (error) {
@@ -540,8 +716,7 @@ export async function applyVisitorReactionCloud(
 
 /**
  * Uploads a full ChannelState (channel info + posts + any local blobKey media)
- * to Firebase Storage + Firestore. Used for initial 1-click cloud sync, backup
- * import, and resetting defaults.
+ * directly to free Firestore collections.
  */
 export async function syncFullStateToCloud(
   state: ChannelState,
@@ -549,7 +724,6 @@ export async function syncFullStateToCloud(
   replaceExistingPosts: Post[] | null,
   onProgress?: (label: string) => void,
 ): Promise<ChannelState> {
-  // 1. Upload local avatar blob if needed
   const nextChannel: ChannelInfo = { ...state.channel };
   if (nextChannel.avatarBlobKey && !nextChannel.avatarSrc.startsWith('https://')) {
     const blob = await getMediaBlob(nextChannel.avatarBlobKey);
@@ -559,32 +733,39 @@ export async function syncFullStateToCloud(
         folder: 'avatars',
         fileName: 'avatar.jpg',
         mimeType: blob.type || 'image/jpeg',
+        type: 'image',
+        uid,
       });
-      nextChannel.avatarSrc = uploaded.url;
-      nextChannel.avatarStoragePath = uploaded.storagePath;
+      nextChannel.avatarSrc = '';
+      nextChannel.avatarMediaId = uploaded.mediaId;
       nextChannel.avatarBlobKey = undefined;
     }
   } else if (nextChannel.avatarSrc.startsWith('data:image/')) {
     onProgress?.('Uploading profile photo…');
-    const res = await fetch(nextChannel.avatarSrc);
-    const blob = await res.blob();
+    const blob = await dataUrlToBlobSafe(nextChannel.avatarSrc);
     const uploaded = await uploadMediaToCloud(blob, {
       folder: 'avatars',
       fileName: 'avatar.jpg',
       mimeType: blob.type || 'image/jpeg',
+      type: 'image',
+      uid,
     });
-    nextChannel.avatarSrc = uploaded.url;
-    nextChannel.avatarStoragePath = uploaded.storagePath;
+    nextChannel.avatarSrc = '';
+    nextChannel.avatarMediaId = uploaded.mediaId;
     nextChannel.avatarBlobKey = undefined;
   }
 
-  // 2. Upload any local media blobs inside posts
   const nextPosts: Post[] = [];
   for (let i = 0; i < state.posts.length; i++) {
     const post = state.posts[i];
     const uploadedMedia: MediaItem[] = [];
     for (const item of post.media) {
-      if (item.src && (item.src.startsWith('https://') || item.src.startsWith('http://') || item.src.startsWith('/'))) {
+      if (item.mediaId) {
+        uploadedMedia.push({ ...item, blobKey: undefined });
+      } else if (
+        item.src &&
+        (item.src.startsWith('https://') || item.src.startsWith('http://') || item.src.startsWith('/'))
+      ) {
         uploadedMedia.push({ ...item, blobKey: undefined });
       } else if (item.blobKey) {
         const blob = await getMediaBlob(item.blobKey);
@@ -593,12 +774,17 @@ export async function syncFullStateToCloud(
           const uploaded = await uploadMediaToCloud(blob, {
             folder: 'posts',
             fileName: item.name || 'media',
-            mimeType: item.mimeType || blob.type || 'application/octet-stream',
+            mimeType: item.mimeType || blob.type || (item.type === 'video' ? 'video/mp4' : 'image/jpeg'),
+            type: item.type,
+            uid,
           });
           uploadedMedia.push({
             ...item,
-            src: uploaded.url,
-            storagePath: uploaded.storagePath,
+            src: '',
+            mediaId: uploaded.mediaId,
+            chunkCount: uploaded.chunkCount,
+            mimeType: uploaded.mimeType,
+            size: uploaded.size,
             blobKey: undefined,
           });
         }
@@ -607,7 +793,6 @@ export async function syncFullStateToCloud(
     nextPosts.push({ ...post, media: uploadedMedia });
   }
 
-  // 3. Commit channel + posts in Firestore batch
   onProgress?.('Saving channel and posts to cloud…');
   try {
     const batch = writeBatch(db);
@@ -616,7 +801,9 @@ export async function syncFullStateToCloud(
       buildChannelPayload(nextChannel, state.settings, uid, true),
     );
 
-    const newIds = new Set(nextPosts.map((p) => p.id.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128)));
+    const newIds = new Set(
+      nextPosts.map((p) => p.id.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128)),
+    );
     if (replaceExistingPosts) {
       for (const old of replaceExistingPosts) {
         if (!newIds.has(old.id)) {

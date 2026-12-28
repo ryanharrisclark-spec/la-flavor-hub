@@ -1,0 +1,238 @@
+import { useState } from 'react';
+import { Film, ImageOff, Maximize2 } from 'lucide-react';
+import type { MediaItem } from '../types/channel';
+import { sanitizeMediaSrc } from '../lib/formatters';
+
+interface MediaGridProps {
+  items: MediaItem[];
+  resolvedUrls: Record<string, string>;
+  onOpenViewer: (index: number) => void;
+}
+
+function getItemSrc(item: MediaItem, resolvedUrls: Record<string, string>): string {
+  if (item.blobKey && resolvedUrls[item.blobKey]) {
+    return sanitizeMediaSrc(resolvedUrls[item.blobKey]);
+  }
+  return sanitizeMediaSrc(item.src);
+}
+
+interface TileProps {
+  item: MediaItem;
+  src: string;
+  aspectClass: string;
+  onClick: () => void;
+  roundedClass?: string;
+}
+
+function MediaTile({ item, src, aspectClass, onClick, roundedClass = '' }: TileProps) {
+  const [failed, setFailed] = useState(false);
+
+  if (!src || failed) {
+    return (
+      <div
+        className={`relative w-full overflow-hidden bg-[var(--tg-surface-subtle)] ${aspectClass} ${roundedClass} flex flex-col items-center justify-center gap-1.5 text-[var(--tg-text-muted)]`}
+      >
+        {item.type === 'video' ? (
+          <Film className="w-6 h-6 opacity-60" />
+        ) : (
+          <ImageOff className="w-6 h-6 opacity-60" />
+        )}
+        <span className="text-xs px-3 text-center truncate max-w-full">
+          {item.name || 'Media unavailable'}
+        </span>
+      </div>
+    );
+  }
+
+  if (item.type === 'video') {
+    return (
+      <div
+        className={`relative w-full overflow-hidden bg-black ${aspectClass} ${roundedClass} group`}
+      >
+        <video
+          src={src}
+          controls
+          playsInline
+          preload="metadata"
+          className="w-full h-full object-cover"
+          onError={() => setFailed(true)}
+        />
+        <button
+          type="button"
+          onClick={onClick}
+          aria-label={`Open ${item.name || 'video'} full screen`}
+          className="absolute top-2 right-2 w-8 h-8 rounded-full bg-black/55 text-white flex items-center justify-center opacity-90 hover:opacity-100 hover:bg-black/75 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+        >
+          <Maximize2 className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`relative block w-full overflow-hidden bg-[var(--tg-surface-subtle)] ${aspectClass} ${roundedClass} group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tg-accent)]`}
+      aria-label={`View ${item.name || 'photo'} full screen`}
+    >
+      <img
+        src={src}
+        alt={item.name || 'La Flavor Hub media'}
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        onError={() => setFailed(true)}
+        className="w-full h-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.02]"
+      />
+    </button>
+  );
+}
+
+/**
+ * Telegram-style adaptive photo/video collage grid supporting unlimited media items.
+ * Never truncates or limits posts to 2 files.
+ */
+export function MediaGrid({ items, resolvedUrls, onOpenViewer }: MediaGridProps) {
+  if (!items || items.length === 0) return null;
+
+  const count = items.length;
+
+  // Single media item: full width natural framing
+  if (count === 1) {
+    const item = items[0];
+    const src = getItemSrc(item, resolvedUrls);
+    return (
+      <div className="overflow-hidden rounded-t-[15px]">
+        <MediaTile
+          item={item}
+          src={src}
+          aspectClass={item.type === 'video' ? 'aspect-video' : 'max-h-[460px] aspect-[4/3]'}
+          onClick={() => onOpenViewer(0)}
+        />
+      </div>
+    );
+  }
+
+  // Two items: clean side-by-side split
+  if (count === 2) {
+    return (
+      <div className="grid grid-cols-2 gap-[2px] overflow-hidden rounded-t-[15px]">
+        {items.map((item, idx) => (
+          <MediaTile
+            key={item.id}
+            item={item}
+            src={getItemSrc(item, resolvedUrls)}
+            aspectClass="aspect-[4/4]"
+            onClick={() => onOpenViewer(idx)}
+          />
+        ))}
+      </div>
+    );
+  }
+
+  // Three items: classic Telegram asymmetric album (1 large left, 2 stacked right)
+  if (count === 3) {
+    return (
+      <div className="grid grid-cols-2 grid-rows-2 gap-[2px] overflow-hidden rounded-t-[15px] h-[300px] sm:h-[360px]">
+        <div className="row-span-2 h-full">
+          <MediaTile
+            item={items[0]}
+            src={getItemSrc(items[0], resolvedUrls)}
+            aspectClass="h-full"
+            onClick={() => onOpenViewer(0)}
+          />
+        </div>
+        <MediaTile
+          item={items[1]}
+          src={getItemSrc(items[1], resolvedUrls)}
+          aspectClass="h-full"
+          onClick={() => onOpenViewer(1)}
+        />
+        <MediaTile
+          item={items[2]}
+          src={getItemSrc(items[2], resolvedUrls)}
+          aspectClass="h-full"
+          onClick={() => onOpenViewer(2)}
+        />
+      </div>
+    );
+  }
+
+  // Four items: crisp Telegram 2x2 album grid
+  if (count === 4) {
+    return (
+      <div className="grid grid-cols-2 gap-[2px] overflow-hidden rounded-t-[15px]">
+        {items.map((item, idx) => (
+          <MediaTile
+            key={item.id}
+            item={item}
+            src={getItemSrc(item, resolvedUrls)}
+            aspectClass="aspect-[4/3]"
+            onClick={() => onOpenViewer(idx)}
+          />
+        ))}
+      </div>
+    );
+  }
+
+  // Five or more items: show ALL media items in balanced Telegram multi-row collage (no cap!)
+  const rows: { startIdx: number; items: MediaItem[]; cols: number }[] = [];
+  let cursor = 0;
+
+  // Lead row of 2 for cinematic Telegram rhythm
+  rows.push({ startIdx: 0, items: items.slice(0, 2), cols: 2 });
+  cursor = 2;
+
+  while (cursor < count) {
+    const remaining = count - cursor;
+    if (remaining === 4) {
+      rows.push({ startIdx: cursor, items: items.slice(cursor, cursor + 2), cols: 2 });
+      cursor += 2;
+    } else if (remaining >= 3) {
+      rows.push({ startIdx: cursor, items: items.slice(cursor, cursor + 3), cols: 3 });
+      cursor += 3;
+    } else if (remaining === 2) {
+      rows.push({ startIdx: cursor, items: items.slice(cursor, cursor + 2), cols: 2 });
+      cursor += 2;
+    } else {
+      rows.push({ startIdx: cursor, items: items.slice(cursor, cursor + 1), cols: 1 });
+      cursor += 1;
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-[2px] overflow-hidden rounded-t-[14px]">
+      {rows.map((row) => (
+        <div
+          key={row.startIdx}
+          className={`grid gap-[2px] ${
+            row.cols === 1
+              ? 'grid-cols-1'
+              : row.cols === 2
+              ? 'grid-cols-2'
+              : 'grid-cols-3'
+          }`}
+        >
+          {row.items.map((item, offset) => {
+            const globalIdx = row.startIdx + offset;
+            return (
+              <MediaTile
+                key={item.id}
+                item={item}
+                src={getItemSrc(item, resolvedUrls)}
+                aspectClass={
+                  row.cols === 1
+                    ? 'aspect-[16/9]'
+                    : row.cols === 2
+                    ? 'aspect-[4/3]'
+                    : 'aspect-square'
+                }
+                onClick={() => onOpenViewer(globalIdx)}
+              />
+            );
+          })}
+        </div>
+      ))}
+    </div>
+  );
+}

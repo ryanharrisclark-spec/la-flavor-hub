@@ -1,0 +1,301 @@
+@import "tailwindcss";
+
+:root {
+  --tg-accent: #229ed9;
+  --tg-accent-hover: #1c8bc2;
+  --tg-accent-soft: rgba(34, 158, 217, 0.12);
+  --tg-accent-soft-hover: rgba(34, 158, 217, 0.2);
+  --tg-bg: #e7edf3;
+  --tg-surface: #ffffff;
+  --tg-surface-elevated: #ffffff;
+  --tg-surface-subtle: #f4f6f9;
+  --tg-bubble: #ffffff;
+  --tg-bubble-border: rgba(15, 23, 42, 0.06);
+  --tg-border: rgba(15, 23, 42, 0.09);
+  --tg-text: #17212b;
+  --tg-text-secondary: #5e7184;
+  --tg-text-muted: #7b8c9d;
+  --tg-divider-bg: rgba(25, 42, 58, 0.34);
+  --tg-divider-text: #ffffff;
+  --tg-pattern-color: rgba(34, 108, 158, 0.055);
+  --tg-highlight-ring: rgba(34, 158, 217, 0.45);
+  --tg-danger: #d94141;
+  --tg-danger-soft: rgba(217, 65, 65, 0.1);
+  --tg-success: #1b9a59;
+  --tg-success-soft: rgba(27, 154, 89, 0.12);
+  --tg-shadow-bubble: 0 1px 2px rgba(16, 35, 52, 0.07);
+  --tg-shadow-pop: 0 10px 30px rgba(16, 35, 52, 0.16), 0 2px 8px rgba(16, 35, 52, 0.08);
+  --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-body: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --tg-accent: #2aabee;
+    --tg-accent-hover: #3db5f2;
+    --tg-accent-soft: rgba(42, 171, 238, 0.16);
+    --tg-accent-soft-hover: rgba(42, 171, 238, 0.26);
+    --tg-bg: #0e1621;
+    --tg-surface: #17212b;
+    --tg-surface-elevated: #1e2a37;
+    --tg-surface-subtle: #202b36;
+    --tg-bubble: #182533;
+    --tg-bubble-border: rgba(255, 255, 255, 0.05);
+    --tg-border: rgba(255, 255, 255, 0.08);
+    --tg-text: #f3f6f9;
+    --tg-text-secondary: #a5b4c4;
+    --tg-text-muted: #768899;
+    --tg-divider-bg: rgba(14, 22, 33, 0.62);
+    --tg-divider-text: #e6eef6;
+    --tg-pattern-color: rgba(100, 170, 225, 0.045);
+    --tg-highlight-ring: rgba(42, 171, 238, 0.55);
+    --tg-danger: #f06464;
+    --tg-danger-soft: rgba(240, 100, 100, 0.16);
+    --tg-success: #45c481;
+    --tg-success-soft: rgba(69, 196, 129, 0.16);
+    --tg-shadow-bubble: 0 1px 2px rgba(0, 0, 0, 0.26);
+    --tg-shadow-pop: 0 14px 36px rgba(0, 0, 0, 0.45), 0 2px 10px rgba(0, 0, 0, 0.28);
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--tg-bg);
+  color: var(--tg-text);
+  font-family: var(--font-body);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+/* Subtle Telegram-inspired culinary geometric chat wallpaper */
+.tg-wallpaper {
+  background-color: var(--tg-bg);
+  background-image:
+    radial-gradient(circle at 20px 24px, var(--tg-pattern-color) 1.6px, transparent 1.7px),
+    radial-gradient(circle at 68px 66px, var(--tg-pattern-color) 2.2px, transparent 2.3px),
+    radial-gradient(circle at 116px 28px, var(--tg-pattern-color) 1.4px, transparent 1.5px),
+    radial-gradient(circle at 46px 102px, var(--tg-pattern-color) 1.8px, transparent 1.9px),
+    radial-gradient(circle at 102px 106px, var(--tg-pattern-color) 1.3px, transparent 1.4px),
+    linear-gradient(135deg, transparent 48.5%, var(--tg-pattern-color) 49%, var(--tg-pattern-color) 51%, transparent 51.5%);
+  background-size: 132px 132px, 132px 132px, 132px 132px, 132px 132px, 132px 132px, 66px 66px;
+}
+
+/* Telegram bubble tail notch (top-left channel post aesthetic) */
+.tg-bubble-tail::before {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  left: -7px;
+  width: 12px;
+  height: 16px;
+  background-color: var(--tg-bubble);
+  clip-path: polygon(100% 0, 100% 100%, 0 100%);
+  border-bottom-left-radius: 3px;
+}
+
+@media (max-width: 640px) {
+  .tg-bubble-tail::before {
+    left: -5px;
+    width: 9px;
+    height: 13px;
+  }
+}
+
+/* Smooth transitions */
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes popIn {
+  from {
+    opacity: 0;
+    transform: scale(0.92) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes pinPulse {
+  0% {
+    box-shadow: 0 0 0 0 var(--tg-highlight-ring), var(--tg-shadow-bubble);
+  }
+  45% {
+    box-shadow: 0 0 0 4px var(--tg-highlight-ring), var(--tg-shadow-bubble);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent, var(--tg-shadow-bubble);
+  }
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes slideUpSheet {
+  from {
+    opacity: 0;
+    transform: translateY(28px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes slideInLeft {
+  from {
+    opacity: 0;
+    transform: translateX(-24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.animate-fade-slide-up {
+  animation: fadeSlideUp 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-pop-in {
+  animation: popIn 170ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-pin-pulse {
+  animation: pinPulse 1400ms cubic-bezier(0.16, 1, 0.3, 1) 1;
+}
+
+.animate-fade-in {
+  animation: fadeIn 180ms ease-out both;
+}
+
+.animate-sheet-up {
+  animation: slideUpSheet 260ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-drawer-left {
+  animation: slideInLeft 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-slide-up,
+  .animate-pop-in,
+  .animate-pin-pulse,
+  .animate-fade-in,
+  .animate-sheet-up,
+  .animate-drawer-left {
+    animation: none !important;
+  }
+}
+
+/* Native touch & momentum scrolling optimizations (prevents double-tap zoom on buttons) */
+html,
+body {
+  touch-action: manipulation;
+  overscroll-behavior: none;
+}
+
+button,
+a,
+label,
+input,
+textarea,
+select,
+[role="button"],
+[role="menuitem"] {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+/* Prevent iOS Safari unwanted auto-zoom on input focus */
+@media (max-width: 768px) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+}
+
+.tg-scroll {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+
+@keyframes toastIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 10px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+.animate-toast-in {
+  animation: toastIn 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Clean custom scrollbar */
+.tg-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.tg-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.tg-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(120, 140, 160, 0.28);
+  border-radius: 9999px;
+}
+
+.tg-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(120, 140, 160, 0.48);
+}
+
+/* Hide scrollbars cleanly for horizontal chip/tab strips on mobile */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Safe-area helpers for notched iPhones, iPads, and Android gesture bars */
+.pt-safe {
+  padding-top: env(safe-area-inset-top);
+}
+.pb-safe {
+  padding-bottom: max(0.625rem, env(safe-area-inset-bottom));
+}
+.pl-safe {
+  padding-left: env(safe-area-inset-left);
+}
+.pr-safe {
+  padding-right: env(safe-area-inset-right);
+}

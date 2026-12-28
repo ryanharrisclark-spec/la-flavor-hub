@@ -1,0 +1,1464 @@
+import { useEffect, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  Download,
+  Eye,
+  Film,
+  ImagePlus,
+  Lock,
+  LogOut,
+  Pencil,
+  Pin,
+  PinOff,
+  Plus,
+  RotateCcw,
+  Save,
+  Settings,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
+  ALLOWED_REACTIONS,
+  MAX_MEDIA_FILE_BYTES,
+  type ChannelInfo,
+  type ChannelSettings,
+  type ChannelState,
+  type MediaItem,
+  type Post,
+  type ReactionCounts,
+} from '../types/channel';
+import {
+  createAvatarDataUrl,
+  createId,
+  detectMediaFileInfo,
+  formatBytes,
+  formatCount,
+  formatFullDateTime12h,
+  fromDatetimeLocalValue,
+  sanitizeMediaSrc,
+  toDatetimeLocalValue,
+} from '../lib/formatters';
+import {
+  clearAllMediaBlobs,
+  exportFullBackup,
+  importFullBackup,
+  saveMediaBlob,
+} from '../lib/db';
+import { createSeedState, DEFAULT_AVATAR_URL } from '../lib/seedData';
+import { VerifiedBadge } from './VerifiedBadge';
+
+const ADMIN_PASSCODE = '676913071';
+const ADMIN_SESSION_KEY = 'lfh_admin_unlocked';
+
+type AdminTab = 'posts' | 'channel' | 'settings';
+
+interface AdminDashboardProps {
+  state: ChannelState;
+  resolvedUrls: Record<string, string>;
+  onStateChange: (next: ChannelState) => Promise<void>;
+  onRefreshBlobUrls: (state: ChannelState) => Promise<void>;
+  onClose: () => void;
+}
+
+interface DraftPost {
+  id: string;
+  isNew: boolean;
+  text: string;
+  media: MediaItem[];
+  timestampLocal: string;
+  views: number;
+  reactions: ReactionCounts;
+  pinned: boolean;
+}
+
+function emptyDraft(): DraftPost {
+  return {
+    id: createId('post'),
+    isNew: true,
+    text: '',
+    media: [],
+    timestampLocal: toDatetimeLocalValue(new Date().toISOString()),
+    views: 1,
+    reactions: {},
+    pinned: false,
+  };
+}
+
+function postToDraft(post: Post): DraftPost {
+  return {
+    id: post.id,
+    isNew: false,
+    text: post.text,
+    media: [...post.media],
+    timestampLocal: toDatetimeLocalValue(post.timestamp),
+    views: post.views,
+    reactions: { ...post.reactions },
+    pinned: post.pinned,
+  };
+}
+
+export function AdminDashboard({
+  state,
+  resolvedUrls,
+  onStateChange,
+  onRefreshBlobUrls,
+  onClose,
+}: AdminDashboardProps) {
+  const [unlocked, setUnlocked] = useState<boolean>(() => {
+    try {
+      return sessionStorage.getItem(ADMIN_SESSION_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [passwordInput, setPasswordInput] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [tab, setTab] = useState<AdminTab>('posts');
+
+  // Toast/status banner inside admin
+  const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  // Post editor state
+  const [draft, setDraft] = useState<DraftPost | null>(null);
+  const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
+  const [isDragging, setIsDragging] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+  // Channel info form state
+  const [channelForm, setChannelForm] = useState<ChannelInfo>(state.channel);
+  const [failedThumbIds, setFailedThumbIds] = useState<Record<string, boolean>>({});
+  const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+
+  // Settings / Backup state
+  const [settingsForm, setSettingsForm] = useState<ChannelSettings>(state.settings);
+
+  useEffect(() => {
+    setChannelForm(state.channel);
+    setSettingsForm(state.settings);
+  }, [state.channel, state.settings]);
+
+  const avatarPreview = sanitizeMediaSrc(
+    channelForm.avatarBlobKey && previewUrls[channelForm.avatarBlobKey]
+      ? previewUrls[channelForm.avatarBlobKey]
+      : channelForm.avatarBlobKey && resolvedUrls[channelForm.avatarBlobKey]
+      ? resolvedUrls[channelForm.avatarBlobKey]
+      : channelForm.avatarSrc,
+  );
+
+  useEffect(() => {
+    if (!notice) return;
+    const t = window.setTimeout(() => setNotice(null), 4000);
+    return () => window.clearTimeout(t);
+  }, [notice]);
+
+  useEffect(() => {
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (draft) {
+          setDraft(null);
+        } else {
+          onClose();
+        }
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [draft, onClose]);
+
+  const handleUnlock = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (passwordInput === ADMIN_PASSCODE) {
+      setUnlocked(true);
+      setAuthError('');
+      setPasswordInput('');
+      try {
+        sessionStorage.setItem(ADMIN_SESSION_KEY, '1');
+      } catch {
+        // Ignore sessionStorage restrictions
+      }
+    } else {
+      setAuthError('Incorrect password. Please try again.');
+    }
+  };
+
+  const handleSignOut = () => {
+    try {
+      sessionStorage.removeItem(ADMIN_SESSION_KEY);
+    } catch {
+      // Ignore
+    }
+    setUnlocked(false);
+    setPasswordInput('');
+    onClose();
+  };
+
+  const getMediaSrc = (item: MediaItem) => {
+    if (item.blobKey && previewUrls[item.blobKey]) return previewUrls[item.blobKey];
+    if (item.blobKey && resolvedUrls[item.blobKey]) return resolvedUrls[item.blobKey];
+    return sanitizeMediaSrc(item.src);
+  };
+
+  const handleFilesSelected = async (files: FileList | File[]) => {
+    if (!draft) return;
+    const fileArray = Array.from(files);
+    if (fileArray.length === 0) return;
+
+    const added: MediaItem[] = [];
+    const newPreviewUrls: Record<string, string> = {};
+    const errors: string[] = [];
+    let storageWarning = false;
+
+    setBusy(true);
+    setUploadingMedia(true);
+    try {
+      for (const file of fileArray) {
+        const detected = detectMediaFileInfo(file);
+        if (!detected) {
+          errors.push(`"${file.name}" is not a supported image or video.`);
+          continue;
+        }
+        if (file.size > MAX_MEDIA_FILE_BYTES) {
+          errors.push(
+            `"${file.name}" exceeds the 20 MB per-file limit (${formatBytes(file.size)}).`,
+          );
+          continue;
+        }
+
+        const blobKey = createId('blob');
+        const { blob, persisted } = await saveMediaBlob(blobKey, file, {
+          mimeType: detected.mimeType,
+          name: file.name,
+        });
+        if (!persisted) storageWarning = true;
+        const objUrl = URL.createObjectURL(blob);
+        newPreviewUrls[blobKey] = objUrl;
+
+        added.push({
+          id: createId('media'),
+          type: detected.type,
+          src: '',
+          blobKey,
+          mimeType: detected.mimeType,
+          name: file.name,
+          size: file.size,
+        });
+      }
+
+      if (Object.keys(newPreviewUrls).length > 0) {
+        setPreviewUrls((prev) => ({ ...prev, ...newPreviewUrls }));
+      }
+      if (added.length > 0) {
+        setDraft((prev) => (prev ? { ...prev, media: [...prev.media, ...added] } : prev));
+        setNotice({
+          kind: errors.length > 0 ? 'error' : 'ok',
+          text:
+            errors.length > 0
+              ? `Added ${added.length} file${added.length === 1 ? '' : 's'}. Skipped: ${errors[0]}`
+              : storageWarning
+              ? `Added ${added.length} file${added.length === 1 ? '' : 's'} (session only — browser storage is restricted).`
+              : `Added ${added.length} file${added.length === 1 ? '' : 's'}.`,
+        });
+      } else if (errors.length > 0) {
+        setNotice({ kind: 'error', text: errors.join(' ') });
+      }
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Failed to upload media.',
+      });
+    } finally {
+      setUploadingMedia(false);
+      setBusy(false);
+    }
+  };
+
+  const moveMedia = (idx: number, direction: -1 | 1) => {
+    setDraft((prev) => {
+      if (!prev) return prev;
+      const target = idx + direction;
+      if (target < 0 || target >= prev.media.length) return prev;
+      const next = [...prev.media];
+      const [moved] = next.splice(idx, 1);
+      next.splice(target, 0, moved);
+      return { ...prev, media: next };
+    });
+  };
+
+  const removeMedia = (idx: number) => {
+    setDraft((prev) => {
+      if (!prev) return prev;
+      return { ...prev, media: prev.media.filter((_, i) => i !== idx) };
+    });
+  };
+
+  const handleSaveDraft = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!draft) return;
+
+    if (!draft.text.trim() && draft.media.length === 0) {
+      setNotice({ kind: 'error', text: 'Add a caption or at least one photo/video.' });
+      return;
+    }
+
+    const cleanReactions: ReactionCounts = {};
+    for (const emoji of ALLOWED_REACTIONS) {
+      const val = Math.max(0, Math.floor(Number(draft.reactions[emoji] ?? 0)));
+      if (val > 0) cleanReactions[emoji] = val;
+    }
+
+    const savedPost: Post = {
+      id: draft.id,
+      text: draft.text.trim(),
+      media: draft.media,
+      timestamp: fromDatetimeLocalValue(draft.timestampLocal),
+      views: Math.max(0, Math.floor(Number(draft.views || 0))),
+      reactions: cleanReactions,
+      pinned: draft.pinned,
+    };
+
+    setBusy(true);
+    try {
+      let nextPosts: Post[];
+      if (draft.isNew) {
+        nextPosts = [...state.posts, savedPost];
+      } else {
+        nextPosts = state.posts.map((p) => (p.id === savedPost.id ? savedPost : p));
+      }
+
+      // Keep only one pinned post at a time when pinning a post
+      if (savedPost.pinned) {
+        nextPosts = nextPosts.map((p) =>
+          p.id === savedPost.id ? { ...p, pinned: true } : { ...p, pinned: false },
+        );
+      }
+
+      const nextState: ChannelState = {
+        ...state,
+        posts: nextPosts,
+      };
+      await onStateChange(nextState);
+      await onRefreshBlobUrls(nextState);
+      setNotice({
+        kind: 'ok',
+        text: draft.isNew ? 'Post published.' : 'Post updated.',
+      });
+      setDraft(null);
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Failed to save post.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTogglePin = async (postId: string) => {
+    const target = state.posts.find((p) => p.id === postId);
+    if (!target) return;
+    const willPin = !target.pinned;
+    const nextPosts = state.posts.map((p) => {
+      if (p.id === postId) return { ...p, pinned: willPin };
+      if (willPin) return { ...p, pinned: false };
+      return p;
+    });
+    await onStateChange({ ...state, posts: nextPosts });
+    setNotice({ kind: 'ok', text: willPin ? 'Post pinned.' : 'Post unpinned.' });
+  };
+
+  const handleDeletePost = async (postId: string) => {
+    const nextPosts = state.posts.filter((p) => p.id !== postId);
+    await onStateChange({ ...state, posts: nextPosts });
+    setConfirmDeleteId(null);
+    setNotice({ kind: 'ok', text: 'Post deleted.' });
+  };
+
+  const handleAvatarUpload = async (file: File | undefined) => {
+    if (!file) return;
+    const detected = detectMediaFileInfo(file);
+    if (!detected || detected.type !== 'image') {
+      setNotice({ kind: 'error', text: 'Profile photo must be an image file.' });
+      return;
+    }
+    if (file.size > MAX_MEDIA_FILE_BYTES) {
+      setNotice({ kind: 'error', text: 'Profile photo must be 20 MB or smaller.' });
+      return;
+    }
+
+    setBusy(true);
+    setUploadingAvatar(true);
+    try {
+      const compactDataUrl = await createAvatarDataUrl(file, detected.mimeType);
+      const blobKey = compactDataUrl ? undefined : createId('avatar');
+      let nextAvatarSrc = compactDataUrl || '';
+
+      if (blobKey) {
+        const { blob } = await saveMediaBlob(blobKey, file, {
+          mimeType: detected.mimeType,
+          name: file.name,
+        });
+        const objUrl = URL.createObjectURL(blob);
+        setPreviewUrls((prev) => ({ ...prev, [blobKey]: objUrl }));
+        nextAvatarSrc = '';
+      }
+
+      const updatedChannel: ChannelInfo = {
+        ...state.channel,
+        name: channelForm.name.trim() || state.channel.name,
+        description: channelForm.description,
+        subscribers: Math.max(0, Math.floor(Number(channelForm.subscribers ?? state.channel.subscribers))),
+        telegramUrl: channelForm.telegramUrl.trim() || state.channel.telegramUrl,
+        avatarSrc: nextAvatarSrc,
+        avatarBlobKey: blobKey,
+      };
+
+      setChannelForm(updatedChannel);
+      const nextState: ChannelState = { ...state, channel: updatedChannel };
+      await onStateChange(nextState);
+      await onRefreshBlobUrls(nextState);
+      setNotice({ kind: 'ok', text: 'Profile photo updated.' });
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Could not update profile photo.',
+      });
+    } finally {
+      setUploadingAvatar(false);
+      setBusy(false);
+    }
+  };
+
+  const handleSaveChannel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const nextState: ChannelState = {
+        ...state,
+        channel: {
+          ...channelForm,
+          name: channelForm.name.trim() || 'La Flavor Hub',
+          description: channelForm.description.trim(),
+          subscribers: Math.max(0, Math.floor(Number(channelForm.subscribers || 0))),
+          telegramUrl: channelForm.telegramUrl.trim() || 'https://t.me/laflavorhub',
+        },
+      };
+      await onStateChange(nextState);
+      await onRefreshBlobUrls(nextState);
+      setNotice({ kind: 'ok', text: 'Channel info updated.' });
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Failed to save channel info.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleToggleReactionsEnabled = async () => {
+    const nextEnabled = !settingsForm.reactionsEnabled;
+    setSettingsForm({ reactionsEnabled: nextEnabled });
+    await onStateChange({
+      ...state,
+      settings: { ...state.settings, reactionsEnabled: nextEnabled },
+    });
+    setNotice({
+      kind: 'ok',
+      text: nextEnabled ? 'Reactions enabled.' : 'Reactions disabled.',
+    });
+  };
+
+  const handleExportBackup = async () => {
+    setBusy(true);
+    try {
+      const payload = await exportFullBackup(state);
+      const json = JSON.stringify(payload);
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const stamp = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `la-flavor-hub-backup-${stamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setNotice({
+        kind: 'ok',
+        text: `Backup exported (${formatBytes(blob.size)}).`,
+      });
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Failed to export backup.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleImportBackup = async (file: File | undefined) => {
+    if (!file) return;
+    setBusy(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const restored = await importFullBackup(parsed);
+      await onStateChange(restored);
+      await onRefreshBlobUrls(restored);
+      setNotice({
+        kind: 'ok',
+        text: `Backup imported (${restored.posts.length} posts restored).`,
+      });
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Could not import backup file.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResetDefaults = async () => {
+    setBusy(true);
+    try {
+      await clearAllMediaBlobs();
+      const seed = createSeedState();
+      await onStateChange(seed);
+      await onRefreshBlobUrls(seed);
+      setConfirmReset(false);
+      setNotice({ kind: 'ok', text: 'Channel restored to default sample posts.' });
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Failed to reset channel.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Sorted newest first inside admin for quick management
+  const adminPosts = [...state.posts].sort(
+    (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime(),
+  );
+
+  if (!unlocked) {
+    return (
+      <div
+        className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-slide-up"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Protected access"
+      >
+        <div
+          className="w-full max-w-sm rounded-2xl bg-[var(--tg-surface)] border border-[var(--tg-border)] p-6"
+          style={{ boxShadow: 'var(--tg-shadow-pop)' }}
+        >
+          <div className="flex items-center justify-between mb-5">
+            <div className="flex items-center gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-[var(--tg-accent-soft)] text-[var(--tg-accent)] flex items-center justify-center">
+                <Lock className="w-4 h-4" />
+              </div>
+              <h2 className="font-display text-lg font-semibold text-[var(--tg-text)]">
+                Channel Access
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              className="w-9 h-9 rounded-full flex items-center justify-center text-[var(--tg-text-muted)] hover:text-[var(--tg-text)] hover:bg-[var(--tg-surface-subtle)] transition-colors cursor-pointer"
+              aria-label="Close"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <form onSubmit={handleUnlock} className="space-y-4">
+            <div>
+              <label
+                htmlFor="admin-passcode-input"
+                className="block text-sm font-medium text-[var(--tg-text-secondary)] mb-1.5"
+              >
+                Enter password
+              </label>
+              <input
+                id="admin-passcode-input"
+                type="password"
+                autoFocus
+                value={passwordInput}
+                onChange={(e) => {
+                  setPasswordInput(e.target.value);
+                  setAuthError('');
+                }}
+                placeholder="Password"
+                className="w-full h-11 px-3.5 rounded-xl bg-[var(--tg-surface-subtle)] border border-[var(--tg-border)] text-[var(--tg-text)] text-sm focus:outline-none focus:ring-2 focus:ring-[var(--tg-accent)]"
+              />
+              {authError && (
+                <p className="mt-2 text-xs font-medium text-[var(--tg-danger)]">
+                  {authError}
+                </p>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="flex-1 h-11 rounded-xl border border-[var(--tg-border)] text-sm font-medium text-[var(--tg-text-secondary)] hover:bg-[var(--tg-surface-subtle)] transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="flex-1 h-11 rounded-xl bg-[var(--tg-accent)] hover:bg-[var(--tg-accent-hover)] text-white text-sm font-semibold transition-colors cursor-pointer"
+              >
+                Unlock
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-[var(--tg-bg)] flex flex-col animate-fade-slide-up pl-safe pr-safe"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Channel Management Dashboard"
+    >
+      {/* Top Dashboard Header */}
+      <header className="sticky top-0 z-20 bg-[var(--tg-surface)] border-b border-[var(--tg-border)] px-3 sm:px-6 pt-safe min-h-[64px] flex items-center justify-between gap-2 sm:gap-4 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={() => (draft ? setDraft(null) : onClose())}
+            className="w-10 h-10 rounded-full flex items-center justify-center text-[var(--tg-text-secondary)] hover:text-[var(--tg-text)] hover:bg-[var(--tg-surface-subtle)] transition-colors cursor-pointer shrink-0"
+            aria-label={draft ? 'Back to posts' : 'Back to channel'}
+          >
+            <ArrowLeft className="w-5 h-5" />
+          </button>
+          <div className="min-w-0">
+            <h1 className="font-display text-base sm:text-lg font-semibold text-[var(--tg-text)] truncate flex items-center gap-1.5">
+              {draft ? (draft.isNew ? 'New Post' : 'Edit Post') : state.channel.name}
+              {!draft && state.channel.verified && <VerifiedBadge className="w-4 h-4" />}
+            </h1>
+            <p className="text-xs text-[var(--tg-text-muted)] truncate">
+              {draft
+                ? 'Changes appear immediately with no edited label'
+                : `${state.posts.length} posts · ${formatCount(state.channel.subscribers)} subscribers`}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-9 px-3.5 rounded-xl border border-[var(--tg-border)] text-xs sm:text-sm font-medium text-[var(--tg-text)] hover:bg-[var(--tg-surface-subtle)] transition-colors cursor-pointer whitespace-nowrap"
+          >
+            View Channel
+          </button>
+          <button
+            type="button"
+            onClick={handleSignOut}
+            className="h-9 px-3 rounded-xl text-[var(--tg-text-secondary)] hover:text-[var(--tg-danger)] hover:bg-[var(--tg-danger-soft)] transition-colors flex items-center gap-1.5 text-xs sm:text-sm font-medium cursor-pointer whitespace-nowrap"
+            aria-label="Lock and exit"
+          >
+            <LogOut className="w-4 h-4" />
+            <span className="hidden sm:inline">Lock</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Notice Banner */}
+      {notice && (
+        <div
+          className={`px-4 sm:px-6 py-2.5 text-sm font-medium flex items-center justify-between gap-3 border-b border-[var(--tg-border)] shrink-0 ${
+            notice.kind === 'ok'
+              ? 'bg-[var(--tg-success-soft)] text-[var(--tg-success)]'
+              : 'bg-[var(--tg-danger-soft)] text-[var(--tg-danger)]'
+          }`}
+          role="status"
+        >
+          <span className="flex items-center gap-2 min-w-0 truncate">
+            {notice.kind === 'ok' ? <Check className="w-4 h-4 shrink-0" /> : <X className="w-4 h-4 shrink-0" />}
+            {notice.text}
+          </span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="p-1 opacity-70 hover:opacity-100 cursor-pointer"
+            aria-label="Dismiss notification"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Navigation Tabs (hidden when inside post editor) */}
+      {!draft && (
+        <div className="bg-[var(--tg-surface)] border-b border-[var(--tg-border)] px-3 sm:px-6 shrink-0">
+          <div className="max-w-5xl mx-auto flex items-center gap-1 sm:gap-2 overflow-x-auto no-scrollbar">
+            {(
+              [
+                { id: 'posts', label: 'Posts' },
+                { id: 'channel', label: 'Channel Info' },
+                { id: 'settings', label: 'Settings & Backup' },
+              ] as { id: AdminTab; label: string }[]
+            ).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTab(item.id)}
+                className={`relative px-3.5 py-3 text-sm font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                  tab === item.id
+                    ? 'text-[var(--tg-accent)]'
+                    : 'text-[var(--tg-text-secondary)] hover:text-[var(--tg-text)]'
+                }`}
+              >
+                {item.label}
+                {tab === item.id && (
+                  <span className="absolute left-2 right-2 bottom-0 h-0.5 rounded-full bg-[var(--tg-accent)]" />
+                )}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Scrollable Body */}
+      <main className="flex-1 overflow-y-auto tg-scroll p-3 sm:p-6 pb-safe">
+        <div className="max-w-5xl mx-auto pb-12">
+          {/* POST EDITOR */}
+          {draft ? (
+            <form onSubmit={handleSaveDraft} className="space-y-6">
+              <div className="rounded-2xl bg-[var(--tg-surface)] border border-[var(--tg-border)] p-5 space-y-5">
+                {/* Post Text */}
+                <div>
+                  <label
+                    htmlFor="post-text-editor"
+                    className="block text-sm font-semibold text-[var(--tg-text)] mb-2"
+                  >
+                    Message Text / Caption
+                  </label>
+                  <textarea
+                    id="post-text-editor"
+                    rows={6}
+                    value={draft.text}
+                    onChange={(e) => setDraft({ ...draft, text: e.target.value })}
+                    placeholder="Write your channel update..."
+                    className="w-full p-3.5 rounded-xl bg-[var(--tg-surface-subtle)] border border-[var(--tg-border)] text-[var(--tg-text)] text-sm leading-relaxed focus:outline-none focus:ring-2 focus:ring-[var(--tg-accent)] resize-y"
+                  />
+                </div>
+
+                {/* Multi-file Media Uploader (unlimited files, up to 20MB per file) */}
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    <label className="text-sm font-semibold text-[var(--tg-text)]">
+                      Photos &amp; Videos
+                    </label>
+                    <span className="text-xs text-[var(--tg-text-muted)]">
+                      Unlimited files · Max 20 MB each
+                    </span>
+                  </div>
+
+                  <label
+                    htmlFor="post-media-file-input"
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setIsDragging(true);
+                    }}
+                    onDragLeave={() => setIsDragging(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setIsDragging(false);
+                      if (e.dataTransfer.files?.length) {
+                        void handleFilesSelected(e.dataTransfer.files);
+                      }
+                    }}
+                    className={`block rounded-xl border-2 border-dashed p-5 text-center transition-colors cursor-pointer ${
+                      isDragging
+                        ? 'border-[var(--tg-accent)] bg-[var(--tg-accent-soft)]'
+                        : 'border-[var(--tg-border)] bg-[var(--tg-surface-subtle)] hover:border-[var(--tg-accent)]/60'
+                    }`}
+                  >
+                    <input
+                      id="post-media-file-input"
+                      type="file"
+                      multiple
+                      accept="image/*,video/*,.heic,.heif,.mov,.mp4,.webm,.m4v,.mkv"
+                      className="sr-only"
+                      disabled={uploadingMedia}
+                      onChange={(e) => {
+                        const selected = e.target.files ? Array.from(e.target.files) : [];
+                        e.target.value = '';
+                        if (selected.length > 0) {
+                          void handleFilesSelected(selected);
+                        }
+                      }}
+                    />
+                    <ImagePlus className="w-7 h-7 mx-auto mb-2 text-[var(--tg-accent)]" />
+                    <p className="text-sm font-medium text-[var(--tg-text)] mb-1">
+                      {uploadingMedia ? 'Uploading files…' : 'Drop photos or videos here'}
+                    </p>
+                    <p className="text-xs text-[var(--tg-text-muted)] mb-3">
+                      Tap anywhere here or select multiple files for a Telegram-style album
+                    </p>
+                    <span className="inline-flex items-center gap-2 h-9 px-4 rounded-xl bg-[var(--tg-accent)] hover:bg-[var(--tg-accent-hover)] text-white text-xs font-semibold transition-colors">
+                      <Upload className="w-3.5 h-3.5" />
+                      {uploadingMedia ? 'Processing…' : 'Choose Files'}
+                    </span>
+                  </label>
+
+                  {/* Attached media list */}
+                  {draft.media.length > 0 && (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 mt-4">
+                      {draft.media.map((item, idx) => {
+                        const src = getMediaSrc(item);
+                        const thumbFailed = failedThumbIds[item.id] || !src;
+                        return (
+                          <div
+                            key={item.id}
+                            className="rounded-xl border border-[var(--tg-border)] bg-[var(--tg-surface-subtle)] overflow-hidden flex flex-col"
+                          >
+                            <div className="relative aspect-square bg-black/10 overflow-hidden flex items-center justify-center">
+                              {thumbFailed ? (
+                                <div className="flex flex-col items-center justify-center gap-1 p-2 text-center text-[var(--tg-text-muted)]">
+                                  {item.type === 'video' ? (
+                                    <Film className="w-6 h-6 opacity-60" />
+                                  ) : (
+                                    <ImagePlus className="w-6 h-6 opacity-60" />
+                                  )}
+                                  <span className="text-[11px] truncate max-w-full">
+                                    {item.name}
+                                  </span>
+                                </div>
+                              ) : item.type === 'video' ? (
+                                <video
+                                  src={src}
+                                  className="w-full h-full object-cover"
+                                  muted
+                                  playsInline
+                                  preload="metadata"
+                                  onError={() =>
+                                    setFailedThumbIds((prev) => ({ ...prev, [item.id]: true }))
+                                  }
+                                />
+                              ) : (
+                                <img
+                                  src={src}
+                                  alt={item.name}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full h-full object-cover"
+                                  onError={() =>
+                                    setFailedThumbIds((prev) => ({ ...prev, [item.id]: true }))
+                                  }
+                                />
+                              )}
+                              {item.type === 'video' && (
+                                <span className="absolute top-1.5 left-1.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-black/70 text-white text-[10px] font-medium">
+                                  <Film className="w-3 h-3" /> Video
+                                </span>
+                              )}
+                            </div>
+                            <div className="p-2 flex items-center justify-between gap-1">
+                              <span className="text-[11px] text-[var(--tg-text-muted)] truncate flex-1">
+                                #{idx + 1} {item.size ? `· ${formatBytes(item.size)}` : ''}
+                              </span>
+                              <div className="flex items-center gap-0.5 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={idx === 0}
+                                  onClick={() => moveMedia(idx, -1)}
+                                  className="p-1 rounded hover:bg-[var(--tg-surface)] text-[var(--tg-text-secondary)] disabled:opacity-30 cursor-pointer"
+                                  aria-label="Move left"
+                                >
+                                  <ArrowLeft className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx === draft.media.length - 1}
+                                  onClick={() => moveMedia(idx, 1)}
+                                  className="p-1 rounded hover:bg-[var(--tg-surface)] text-[var(--tg-text-secondary)] disabled:opacity-30 cursor-pointer"
+                                  aria-label="Move right"
+                                >
+                                  <ArrowRight className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removeMedia(idx)}
+                                  className="p-1 rounded hover:bg-[var(--tg-danger-soft)] text-[var(--tg-danger)] cursor-pointer"
+                                  aria-label="Remove file"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Date/Time, Views, Pin */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 border-t border-[var(--tg-border)]">
+                  <div>
+                    <label
+                      htmlFor="post-datetime"
+                      className="block text-sm font-medium text-[var(--tg-text-secondary)] mb-1.5"
+                    >
+                      Date &amp; Time
+                    </label>
+                    <input
+                      id="post-datetime"
+                      type="datetime-local"
+                      value={draft.timestampLocal}
+                      onChange={(e) => setDraft({ ...draft, timestampLocal: e.target.value })}
+                      className="w-full h-11 px-3 rounded-xl bg-[var(--tg-surface-subtle)] border border-[var(--tg-border)] text-[var(--tg-text)] text-sm tabular-nums focus:outline-none focus:ring-2 focus:ring-[var(--tg-accent)]"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="post-views"
+                      className="block text-sm font-medium text-[var(--tg-text-secondary)] mb-1.5"
+                    >
+                      View Count
+                    </label>
+                    <input
+                      id="post-views"
+                      type="number"
+                      min={0}
+                      value={draft.views}
+                      onChange={(e) =>
+                        setDraft({ ...draft, views: Math.max(0, Number(e.target.value || 0)) })
+                      }
+                      className="w-full h-11 px-3 rounded-xl bg-[var(--tg-surface-subtle)] border border-[var(--tg-border)] text-[var(--tg-text)] text-sm tabular-nums focus:outline-none focus:ring-2 focus:ring-[var(--tg-accent)]"
+                    />
+                  </div>
+
+                  <div className="flex flex-col justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setDraft({ ...draft, pinned: !draft.pinned })}
+                      className={`h-11 px-4 rounded-xl border text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+                        draft.pinned
+                          ? 'bg-[var(--tg-accent-soft)] border-[var(--tg-accent)] text-[var(--tg-accent)]'
+                          : 'bg-[var(--tg-surface-subtle)] border-[var(--tg-border)] text-[var(--tg-text-secondary)] hover:text-[var(--tg-text)]'
+                      }`}
+                    >
+                      {draft.pinned ? <Pin className="w-4 h-4" /> : <PinOff className="w-4 h-4" />}
+                      {draft.pinned ? 'Pinned Post' : 'Pin this Post'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Manual Reaction Count Controls */}
+                <div className="pt-2 border-t border-[var(--tg-border)]">
+                  <div className="flex items-center justify-between mb-3">
+                    <label className="text-sm font-semibold text-[var(--tg-text)]">
+                      Reaction Counts
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setDraft({ ...draft, reactions: {} })}
+                      className="text-xs font-medium text-[var(--tg-text-muted)] hover:text-[var(--tg-danger)] cursor-pointer"
+                    >
+                      Clear all
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
+                    {ALLOWED_REACTIONS.map((emoji) => (
+                      <label
+                        key={emoji}
+                        className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-[var(--tg-surface-subtle)] border border-[var(--tg-border)]"
+                      >
+                        <span className="text-lg leading-none select-none">{emoji}</span>
+                        <input
+                          type="number"
+                          min={0}
+                          value={draft.reactions[emoji] ?? 0}
+                          onChange={(e) => {
+                            const nextVal = Math.max(0, Math.floor(Number(e.target.value || 0)));
+                            setDraft({
+                              ...draft,
+                              reactions: { ...draft.reactions, [emoji]: nextVal },
+                            });
+                          }}
+                          className="w-full bg-transparent text-sm text-[var(--tg-text)] tabular-nums focus:outline-none text-right"
+                          aria-label={`${emoji} count`}
+                        />
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Action buttons */}
+              <div className="flex items-center justify-end gap-3">
+                <button
+                  type="button"
+                  onClick={() => setDraft(null)}
+                  className="h-11 px-5 rounded-xl border border-[var(--tg-border)] text-sm font-medium text-[var(--tg-text-secondary)] hover:bg-[var(--tg-surface)] transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="h-11 px-6 rounded-xl bg-[var(--tg-accent)] hover:bg-[var(--tg-accent-hover)] text-white text-sm font-semibold flex items-center gap-2 transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <Save className="w-4 h-4" />
+                  {draft.isNew ? 'Publish Post' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          ) : tab === 'posts' ? (
+            /* POSTS LIST */
+            <div className="space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-lg font-semibold text-[var(--tg-text)]">
+                    Published Posts
+                  </h2>
+                  <p className="text-xs text-[var(--tg-text-muted)]">
+                    Public feed orders oldest at the top and newest at the bottom.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDraft(emptyDraft())}
+                  className="h-10 px-4 rounded-xl bg-[var(--tg-accent)] hover:bg-[var(--tg-accent-hover)] text-white text-sm font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-4 h-4" />
+                  New Post
+                </button>
+              </div>
+
+              {adminPosts.length === 0 ? (
+                <div className="rounded-2xl bg-[var(--tg-surface)] border border-[var(--tg-border)] p-10 text-center">
+                  <p className="text-sm text-[var(--tg-text-secondary)] mb-4">
+                    No posts published yet.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setDraft(emptyDraft())}
+                    className="h-10 px-5 rounded-xl bg-[var(--tg-accent)] text-white text-sm font-semibold cursor-pointer"
+                  >
+                    Create First Post
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {adminPosts.map((post) => {
+                    const thumb = post.media[0];
+                    const thumbSrc = thumb ? getMediaSrc(thumb) : '';
+                    const reactionTotal = Object.values(post.reactions).reduce(
+                      (sum, v) => sum + (v ?? 0),
+                      0,
+                    );
+                    return (
+                      <div
+                        key={post.id}
+                        className="rounded-2xl bg-[var(--tg-surface)] border border-[var(--tg-border)] p-4 flex flex-col sm:flex-row sm:items-center gap-4"
+                      >
+                        {thumb && (
+                          <div className="w-full sm:w-20 h-36 sm:h-20 rounded-xl overflow-hidden bg-[var(--tg-surface-subtle)] shrink-0">
+                            {thumb.type === 'video' ? (
+                              <video
+                                src={thumbSrc}
+                                className="w-full h-full object-cover"
+                                muted
+                                preload="metadata"
+                              />
+                            ) : (
+                              <img
+                                src={thumbSrc}
+                                alt=""
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            )}
+                          </div>
+                        )}
+
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-2 text-xs text-[var(--tg-text-muted)] mb-1">
+                            {post.pinned && (
+                              <span className="inline-flex items-center gap-1 text-[var(--tg-accent)] font-medium">
+                                <Pin className="w-3 h-3" /> Pinned
+                              </span>
+                            )}
+                            {post.pinned && <span aria-hidden="true">·</span>}
+                            <span className="tabular-nums">{formatFullDateTime12h(post.timestamp)}</span>
+                          </div>
+                          <p className="text-sm text-[var(--tg-text)] line-clamp-2 mb-1.5">
+                            {post.text || `${post.media.length} media attachment${post.media.length === 1 ? '' : 's'}`}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--tg-text-muted)] tabular-nums">
+                            <span className="inline-flex items-center gap-1">
+                              <Eye className="w-3.5 h-3.5" /> {formatCount(post.views)}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>{formatCount(reactionTotal)} reactions</span>
+                            {post.media.length > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>
+                                  {post.media.length} file{post.media.length === 1 ? '' : 's'}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0 pt-2 sm:pt-0 border-t sm:border-t-0 border-[var(--tg-border)]">
+                          <button
+                            type="button"
+                            onClick={() => void handleTogglePin(post.id)}
+                            className={`h-9 px-3 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                              post.pinned
+                                ? 'border-[var(--tg-accent)] bg-[var(--tg-accent-soft)] text-[var(--tg-accent)]'
+                                : 'border-[var(--tg-border)] text-[var(--tg-text-secondary)] hover:text-[var(--tg-text)]'
+                            }`}
+                            title={post.pinned ? 'Unpin' : 'Pin'}
+                          >
+                            {post.pinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
+                            <span>{post.pinned ? 'Unpin' : 'Pin'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDraft(postToDraft(post))}
+                            className="h-9 px-3 rounded-xl border border-[var(--tg-border)] text-xs font-medium text-[var(--tg-text)] hover:bg-[var(--tg-surface-subtle)] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            <span>Edit</span>
+                          </button>
+                          {confirmDeleteId === post.id ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => void handleDeletePost(post.id)}
+                                className="h-9 px-2.5 rounded-xl bg-[var(--tg-danger)] text-white text-xs font-semibold cursor-pointer"
+                              >
+                                Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="h-9 px-2.5 rounded-xl border border-[var(--tg-border)] text-xs text-[var(--tg-text-secondary)] cursor-pointer"
+                              >
+                                No
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(post.id)}
+                              className="h-9 w-9 rounded-xl border border-[var(--tg-border)] text-[var(--tg-text-muted)] hover:text-[var(--tg-danger)] hover:bg-[var(--tg-danger-soft)] hover:border-transparent flex items-center justify-center transition-colors cursor-pointer"
+                              aria-label="Delete post"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : tab === 'channel' ? (
+            /* CHANNEL INFO EDITOR */
+            <form
+              onSubmit={handleSaveChannel}
+              className="rounded-2xl bg-[var(--tg-surface)] border border-[var(--tg-border)] p-5 sm:p-6 space-y-6"
+            >
+              <h2 className="font-display text-lg font-semibold text-[var(--tg-text)]">
+                Channel Profile
+              </h2>
+
+              <div className="flex flex-col sm:flex-row sm:items-center gap-5">
+                <div className="w-20 h-20 rounded-full overflow-hidden bg-[var(--tg-surface-subtle)] border border-[var(--tg-border)] shrink-0">
+                  {avatarPreview ? (
+                    <img
+                      src={avatarPreview}
+                      alt={channelForm.name}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center text-[var(--tg-accent)] font-display font-bold text-2xl">
+                      {(channelForm.name || 'L').charAt(0).toUpperCase()}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <label
+                    htmlFor="channel-avatar-file-input"
+                    className={`h-9 px-4 rounded-xl bg-[var(--tg-accent-soft)] text-[var(--tg-accent)] hover:bg-[var(--tg-accent-soft-hover)] text-xs font-semibold transition-colors inline-flex items-center gap-1.5 cursor-pointer ${
+                      uploadingAvatar ? 'opacity-60 pointer-events-none' : ''
+                    }`}
+                  >
+                    <input
+                      id="channel-avatar-file-input"
+                      type="file"
+                      accept="image/*,.heic,.heif,.webp,.avif,.png,.jpg,.jpeg,.gif"
+                      className="sr-only"
+                      disabled={uploadingAvatar}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (file) void handleAvatarUpload(file);
+                      }}
+                    />
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{uploadingAvatar ? 'Updating…' : 'Upload Photo'}</span>
+                  </label>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      void (async () => {
+                        const updatedChannel: ChannelInfo = {
+                          ...channelForm,
+                          avatarSrc: DEFAULT_AVATAR_URL,
+                          avatarBlobKey: undefined,
+                        };
+                        setChannelForm(updatedChannel);
+                        await onStateChange({ ...state, channel: updatedChannel });
+                        await onRefreshBlobUrls({ ...state, channel: updatedChannel });
+                        setNotice({ kind: 'ok', text: 'Default profile photo restored.' });
+                      })();
+                    }}
+                    className="h-9 px-3.5 rounded-xl border border-[var(--tg-border)] text-xs font-medium text-[var(--tg-text-secondary)] hover:text-[var(--tg-text)] transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    Reset Default
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label
+                    htmlFor="channel-name"
+                    className="block text-sm font-medium text-[var(--tg-text-secondary)] mb-1.5"
+                  >
+                    Channel Name
+                  </label>
+                  <input
+                    id="channel-name"
+                    type="text"
+                    required
+                    value={channelForm.name}
+                    onChange={(e) => setChannelForm({ ...channelForm, name: e.target.value })}
+                    className="w-full h-11 px-3.5 rounded-xl bg-[var(--tg-surface-subtle)] border border-[var(--tg-border)] text-sm text-[var(--tg-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tg-accent)]"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="channel-subscribers"
+                    className="block text-sm font-medium text-[var(--tg-text-secondary)] mb-1.5"
+                  >
+                    Subscribers
+                  </label>
+                  <input
+                    id="channel-subscribers"
+                    type="number"
+                    min={0}
+                    value={channelForm.subscribers}
+                    onChange={(e) =>
+                      setChannelForm({
+                        ...channelForm,
+                        subscribers: Math.max(0, Math.floor(Number(e.target.value || 0))),
+                      })
+                    }
+                    className="w-full h-11 px-3.5 rounded-xl bg-[var(--tg-surface-subtle)] border border-[var(--tg-border)] text-sm text-[var(--tg-text)] tabular-nums focus:outline-none focus:ring-2 focus:ring-[var(--tg-accent)]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="channel-telegram-url"
+                  className="block text-sm font-medium text-[var(--tg-text-secondary)] mb-1.5"
+                >
+                  Telegram Channel Link
+                </label>
+                <input
+                  id="channel-telegram-url"
+                  type="url"
+                  required
+                  value={channelForm.telegramUrl}
+                  onChange={(e) =>
+                    setChannelForm({ ...channelForm, telegramUrl: e.target.value })
+                  }
+                  placeholder="https://t.me/yourchannel"
+                  className="w-full h-11 px-3.5 rounded-xl bg-[var(--tg-surface-subtle)] border border-[var(--tg-border)] text-sm text-[var(--tg-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tg-accent)]"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="channel-description"
+                  className="block text-sm font-medium text-[var(--tg-text-secondary)] mb-1.5"
+                >
+                  Short Description
+                </label>
+                <textarea
+                  id="channel-description"
+                  rows={3}
+                  value={channelForm.description}
+                  onChange={(e) =>
+                    setChannelForm({ ...channelForm, description: e.target.value })
+                  }
+                  className="w-full p-3.5 rounded-xl bg-[var(--tg-surface-subtle)] border border-[var(--tg-border)] text-sm text-[var(--tg-text)] leading-relaxed focus:outline-none focus:ring-2 focus:ring-[var(--tg-accent)] resize-y"
+                />
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="h-11 px-6 rounded-xl bg-[var(--tg-accent)] hover:bg-[var(--tg-accent-hover)] text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  <Save className="w-4 h-4" />
+                  Save Channel Info
+                </button>
+              </div>
+            </form>
+          ) : (
+            /* SETTINGS & BACKUP */
+            <div className="space-y-5">
+              {/* Reactions toggle */}
+              <div className="rounded-2xl bg-[var(--tg-surface)] border border-[var(--tg-border)] p-5 sm:p-6 flex items-center justify-between gap-4">
+                <div>
+                  <h3 className="font-display text-base font-semibold text-[var(--tg-text)] flex items-center gap-2">
+                    <Settings className="w-4 h-4 text-[var(--tg-accent)]" />
+                    Channel Reactions
+                  </h3>
+                  <p className="text-sm text-[var(--tg-text-secondary)] mt-1">
+                    Allow visitors to react using {ALLOWED_REACTIONS.join(' ')}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settingsForm.reactionsEnabled}
+                  onClick={() => void handleToggleReactionsEnabled()}
+                  className={`relative w-12 h-7 rounded-full transition-colors cursor-pointer shrink-0 ${
+                    settingsForm.reactionsEnabled ? 'bg-[var(--tg-accent)]' : 'bg-[var(--tg-border)]'
+                  }`}
+                >
+                  <span
+                    className={`absolute top-0.5 left-0.5 w-6 h-6 rounded-full bg-white shadow transition-transform ${
+                      settingsForm.reactionsEnabled ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* Export / Import Backup */}
+              <div className="rounded-2xl bg-[var(--tg-surface)] border border-[var(--tg-border)] p-5 sm:p-6 space-y-4">
+                <div>
+                  <h3 className="font-display text-base font-semibold text-[var(--tg-text)]">
+                    Export &amp; Import Backup
+                  </h3>
+                  <p className="text-sm text-[var(--tg-text-secondary)] mt-1">
+                    Posts, settings, and uploaded photos/videos are saved permanently in your browser. Export a complete JSON backup anytime to save or transfer across devices.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleExportBackup()}
+                    className="h-10 px-4 rounded-xl bg-[var(--tg-accent)] hover:bg-[var(--tg-accent-hover)] text-white text-sm font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    <Download className="w-4 h-4" />
+                    Export Backup
+                  </button>
+
+                  <label
+                    htmlFor="import-backup-file-input"
+                    className={`h-10 px-4 rounded-xl border border-[var(--tg-border)] text-sm font-medium text-[var(--tg-text)] hover:bg-[var(--tg-surface-subtle)] inline-flex items-center gap-2 transition-colors cursor-pointer ${
+                      busy ? 'opacity-60 pointer-events-none' : ''
+                    }`}
+                  >
+                    <input
+                      id="import-backup-file-input"
+                      type="file"
+                      accept="application/json,.json"
+                      className="sr-only"
+                      disabled={busy}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = '';
+                        if (file) void handleImportBackup(file);
+                      }}
+                    />
+                    <Upload className="w-4 h-4" />
+                    Import Backup
+                  </label>
+                </div>
+              </div>
+
+              {/* Reset Default Sample Content */}
+              <div className="rounded-2xl bg-[var(--tg-surface)] border border-[var(--tg-border)] p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div>
+                  <h3 className="font-display text-base font-semibold text-[var(--tg-text)]">
+                    Reset Sample Content
+                  </h3>
+                  <p className="text-sm text-[var(--tg-text-secondary)] mt-1">
+                    Restore the original La Flavor Hub sample posts and channel details.
+                  </p>
+                </div>
+                {confirmReset ? (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleResetDefaults()}
+                      className="h-9 px-4 rounded-xl bg-[var(--tg-danger)] text-white text-xs font-semibold cursor-pointer"
+                    >
+                      Confirm Reset
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmReset(false)}
+                      className="h-9 px-3 rounded-xl border border-[var(--tg-border)] text-xs text-[var(--tg-text-secondary)] cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmReset(true)}
+                    className="h-10 px-4 rounded-xl border border-[var(--tg-border)] text-sm font-medium text-[var(--tg-danger)] hover:bg-[var(--tg-danger-soft)] hover:border-transparent inline-flex items-center gap-2 transition-colors cursor-pointer shrink-0"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    Reset Defaults
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </main>
+    </div>
+  );
+}

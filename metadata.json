@@ -1,0 +1,6 @@
+{
+  "name": "La Flavor Hub",
+  "description": "Official channel feed for La Flavor Hub featuring daily culinary drops, tasting galleries, recipes, and updates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

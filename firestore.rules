@@ -1,0 +1,246 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Global Primitives ----
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'keshandteo@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isSafeUrlOrPath(val) {
+      return val is string && (
+        val.size() == 0 ||
+        val.matches('^https?://.+') ||
+        val.matches('^/.*')
+      );
+    }
+
+    function isValidReactionKeyCount(mapData, key) {
+      return !(key in mapData) || (
+        mapData[key] is int &&
+        mapData[key] >= 0 &&
+        mapData[key] <= 100000000
+      );
+    }
+
+    function isValidReactionDelta(newMap, oldMap, key) {
+      return (
+        ((key in newMap ? newMap[key] : 0) - (key in oldMap ? oldMap[key] : 0)) >= -1 &&
+        ((key in newMap ? newMap[key] : 0) - (key in oldMap ? oldMap[key] : 0)) <= 1
+      );
+    }
+
+    function isValidReactionsMap(mapData) {
+      return mapData is map &&
+        mapData.size() <= 11 &&
+        mapData.keys().hasOnly([
+          '👍', '❤️', '🔥', '🥰', '👏', '😁', '🎉', '🤩', '😮', '🙏', '💯'
+        ]) &&
+        isValidReactionKeyCount(mapData, '👍') &&
+        isValidReactionKeyCount(mapData, '❤️') &&
+        isValidReactionKeyCount(mapData, '🔥') &&
+        isValidReactionKeyCount(mapData, '🥰') &&
+        isValidReactionKeyCount(mapData, '👏') &&
+        isValidReactionKeyCount(mapData, '😁') &&
+        isValidReactionKeyCount(mapData, '🎉') &&
+        isValidReactionKeyCount(mapData, '🤩') &&
+        isValidReactionKeyCount(mapData, '😮') &&
+        isValidReactionKeyCount(mapData, '🙏') &&
+        isValidReactionKeyCount(mapData, '💯');
+    }
+
+    function isValidVisitorReactionDeltas(newMap, oldMap) {
+      return newMap.diff(oldMap).affectedKeys().size() >= 1 &&
+        newMap.diff(oldMap).affectedKeys().size() <= 2 &&
+        isValidReactionDelta(newMap, oldMap, '👍') &&
+        isValidReactionDelta(newMap, oldMap, '❤️') &&
+        isValidReactionDelta(newMap, oldMap, '🔥') &&
+        isValidReactionDelta(newMap, oldMap, '🥰') &&
+        isValidReactionDelta(newMap, oldMap, '👏') &&
+        isValidReactionDelta(newMap, oldMap, '😁') &&
+        isValidReactionDelta(newMap, oldMap, '🎉') &&
+        isValidReactionDelta(newMap, oldMap, '🤩') &&
+        isValidReactionDelta(newMap, oldMap, '😮') &&
+        isValidReactionDelta(newMap, oldMap, '🙏') &&
+        isValidReactionDelta(newMap, oldMap, '💯');
+    }
+
+    function isValidMediaList(listData) {
+      return listData is list &&
+        listData.size() <= 50 &&
+        (listData.size() == 0 || (
+          listData[0] is map &&
+          listData[0].keys().hasAll(['id', 'type', 'src', 'mimeType', 'name']) &&
+          listData[0].id is string && listData[0].id.size() > 0 && listData[0].id.size() <= 128 &&
+          (listData[0].type == 'image' || listData[0].type == 'video') &&
+          listData[0].src is string && listData[0].src.size() <= 2048 && isSafeUrlOrPath(listData[0].src) &&
+          listData[0].mimeType is string && listData[0].mimeType.size() <= 128 &&
+          listData[0].name is string && listData[0].name.size() <= 255
+        ));
+    }
+
+    // ---- Validation Blueprints ----
+    function isValidChannel(data) {
+      return data.keys().hasAll([
+          'name', 'avatarSrc', 'description', 'subscribers',
+          'telegramUrl', 'verified', 'reactionsEnabled', 'seeded',
+          'updatedAt', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'name', 'avatarSrc', 'avatarStoragePath', 'description', 'subscribers',
+          'telegramUrl', 'verified', 'reactionsEnabled', 'seeded',
+          'updatedAt', 'updatedBy'
+        ]) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.avatarSrc is string && data.avatarSrc.size() <= 2048 && isSafeUrlOrPath(data.avatarSrc) &&
+        (!('avatarStoragePath' in data) || (data.avatarStoragePath is string && data.avatarStoragePath.size() <= 512)) &&
+        data.description is string && data.description.size() <= 1000 &&
+        data.subscribers is int && data.subscribers >= 0 && data.subscribers <= 1000000000 &&
+        data.telegramUrl is string && data.telegramUrl.size() >= 1 && data.telegramUrl.size() <= 500 && data.telegramUrl.matches('^https?://.+') &&
+        data.verified is bool &&
+        data.reactionsEnabled is bool &&
+        data.seeded is bool &&
+        data.updatedAt is timestamp &&
+        data.updatedBy is string && isValidId(data.updatedBy);
+    }
+
+    function isValidPost(data) {
+      return data.keys().hasAll([
+          'text', 'media', 'timestamp', 'views', 'reactions',
+          'pinned', 'createdAt', 'updatedAt', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'text', 'media', 'timestamp', 'views', 'reactions',
+          'pinned', 'createdAt', 'updatedAt', 'updatedBy'
+        ]) &&
+        data.text is string && data.text.size() <= 10000 &&
+        isValidMediaList(data.media) &&
+        data.timestamp is string && data.timestamp.size() >= 10 && data.timestamp.size() <= 64 &&
+        data.views is int && data.views >= 0 && data.views <= 1000000000 &&
+        isValidReactionsMap(data.reactions) &&
+        data.pinned is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedBy is string && isValidId(data.updatedBy);
+    }
+
+    function reactionsAreEnabled() {
+      return get(/databases/$(database)/documents/channel/main).data.reactionsEnabled == true;
+    }
+
+    // ---- Health Check Document (used by startup testConnection) ----
+    match /test/connection {
+      allow get: if true;
+      allow list, create, update, delete: if false;
+    }
+
+    // ---- Admin Role Markers (read-only self/admin lookup) ----
+    match /admins/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    // ---- Global Channel Configuration ----
+    match /channel/{channelId} {
+      allow get: if isValidId(channelId) && channelId == 'main';
+      allow list: if false;
+
+      allow create: if isAdmin() &&
+        isValidId(channelId) &&
+        channelId == 'main' &&
+        isValidChannel(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid;
+
+      allow update: if isAdmin() &&
+        isValidId(channelId) &&
+        channelId == 'main' &&
+        isValidChannel(incoming()) &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'avatarSrc', 'avatarStoragePath', 'description',
+          'subscribers', 'telegramUrl', 'verified', 'reactionsEnabled',
+          'seeded', 'updatedAt', 'updatedBy'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // ---- Global Channel Posts ----
+    match /posts/{postId} {
+      allow get: if isValidId(postId);
+      allow list: if ('limit' in request.query) && request.query.limit <= 200;
+
+      allow create: if isAdmin() &&
+        isValidId(postId) &&
+        isValidPost(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid;
+
+      allow update: if isValidId(postId) && isValidPost(incoming()) && (
+        // Action 1: Admin full post update (createdAt stays immutable)
+        (
+          isAdmin() &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().updatedBy == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'text', 'media', 'timestamp', 'views', 'reactions',
+            'pinned', 'updatedAt', 'updatedBy'
+          ])
+        ) ||
+        // Action 2: Admin pin toggle
+        (
+          isAdmin() &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().updatedBy == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'pinned', 'updatedAt', 'updatedBy'
+          ])
+        ) ||
+        // Action 3: Public visitor reaction add / remove / switch (1 reaction delta max)
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['reactions']) &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == existing().updatedAt &&
+          incoming().updatedBy == existing().updatedBy &&
+          isValidVisitorReactionDeltas(incoming().reactions, existing().reactions) &&
+          reactionsAreEnabled()
+        )
+      );
+
+      allow delete: if isAdmin() && isValidId(postId);
+    }
+  }
+}

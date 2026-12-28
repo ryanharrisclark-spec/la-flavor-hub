@@ -1,0 +1,172 @@
+{
+  "entities": {
+    "ChannelDoc": {
+      "title": "ChannelDoc",
+      "description": "Global La Flavor Hub channel profile and settings synced to all devices in real time.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Public channel display name."
+        },
+        "avatarSrc": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048,
+          "description": "Public HTTPS URL or bundled asset path for channel profile image."
+        },
+        "avatarStoragePath": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 512,
+          "description": "Firebase Storage path for uploaded channel profile image."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000,
+          "description": "Channel bio/description."
+        },
+        "subscribers": {
+          "type": "integer",
+          "description": "Public subscriber count."
+        },
+        "telegramUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "Target Telegram channel URL."
+        },
+        "verified": {
+          "type": "boolean",
+          "description": "Whether the verified checkmark badge is shown."
+        },
+        "reactionsEnabled": {
+          "type": "boolean",
+          "description": "Global toggle controlling whether visitors can react to posts."
+        },
+        "seeded": {
+          "type": "boolean",
+          "description": "Marks that initial sample content was uploaded once."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the admin who last updated the channel."
+        }
+      },
+      "required": [
+        "name",
+        "avatarSrc",
+        "description",
+        "subscribers",
+        "telegramUrl",
+        "verified",
+        "reactionsEnabled",
+        "seeded",
+        "updatedAt",
+        "updatedBy"
+      ]
+    },
+    "PostDoc": {
+      "title": "PostDoc",
+      "description": "A single channel feed post with text, cloud media URLs, views, reactions, and pin status.",
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 10000,
+          "description": "Message text or media caption."
+        },
+        "media": {
+          "type": "array",
+          "description": "Bounded list (max 50) of attached cloud media descriptors."
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time",
+          "minLength": 10,
+          "maxLength": 64,
+          "description": "ISO 8601 publication date/time controlling chronological order."
+        },
+        "views": {
+          "type": "integer",
+          "description": "Post view count."
+        },
+        "reactions": {
+          "type": "object",
+          "description": "Map of allowed reaction emojis to integer counts."
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Whether this post is pinned to the top banner."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Immutable server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last admin update."
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the admin who created or last edited the post."
+        }
+      },
+      "required": [
+        "text",
+        "media",
+        "timestamp",
+        "views",
+        "reactions",
+        "pinned",
+        "createdAt",
+        "updatedAt",
+        "updatedBy"
+      ]
+    },
+    "AdminDoc": {
+      "title": "AdminDoc",
+      "description": "Admin role marker document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "description": "Role label."
+        }
+      },
+      "required": ["role"]
+    }
+  },
+  "firestore": {
+    "/channel/{channelId}": {
+      "schema": { "$ref": "ChannelDoc" },
+      "description": "Stores the global channel configuration document at /channel/main."
+    },
+    "/posts/{postId}": {
+      "schema": { "$ref": "PostDoc" },
+      "description": "Public chronological channel posts synced in real time across all devices."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "AdminDoc" },
+      "description": "Server-managed administrator role markers."
+    }
+  }
+}

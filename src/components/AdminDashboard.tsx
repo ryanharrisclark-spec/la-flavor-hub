@@ -3,6 +3,8 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  Cloud,
+  CloudOff,
   Download,
   Eye,
   Film,
@@ -20,6 +22,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import type { User } from 'firebase/auth';
 import {
   ALLOWED_REACTIONS,
   MAX_MEDIA_FILE_BYTES,
@@ -45,8 +48,22 @@ import {
   clearAllMediaBlobs,
   exportFullBackup,
   importFullBackup,
-  saveMediaBlob,
 } from '../lib/db';
+import {
+  deleteMediaFromCloud,
+  deletePostCloud,
+  saveChannelCloud,
+  savePostCloud,
+  syncFullStateToCloud,
+  togglePinPostCloud,
+  uploadMediaToCloud,
+} from '../lib/cloudStore';
+import {
+  ADMIN_EMAIL,
+  formatFriendlyFirebaseError,
+  signInAdminWithGoogle,
+  signOutAdmin,
+} from '../lib/firebase';
 import { createSeedState, DEFAULT_AVATAR_URL } from '../lib/seedData';
 import { VerifiedBadge } from './VerifiedBadge';
 
@@ -58,6 +75,10 @@ type AdminTab = 'posts' | 'channel' | 'settings';
 interface AdminDashboardProps {
   state: ChannelState;
   resolvedUrls: Record<string, string>;
+  hasCloudChannelDoc: boolean;
+  cloudSynced: boolean;
+  authUser: User | null;
+  isAdminUser: boolean;
   onStateChange: (next: ChannelState) => Promise<void>;
   onRefreshBlobUrls: (state: ChannelState) => Promise<void>;
   onClose: () => void;
@@ -103,6 +124,10 @@ function postToDraft(post: Post): DraftPost {
 export function AdminDashboard({
   state,
   resolvedUrls,
+  hasCloudChannelDoc,
+  cloudSynced,
+  authUser,
+  isAdminUser,
   onStateChange,
   onRefreshBlobUrls,
   onClose,
@@ -130,17 +155,22 @@ export function AdminDashboard({
   const [confirmReset, setConfirmReset] = useState(false);
   // Channel info form state
   const [channelForm, setChannelForm] = useState<ChannelInfo>(state.channel);
+  const [channelDirty, setChannelDirty] = useState(false);
   const [failedThumbIds, setFailedThumbIds] = useState<Record<string, boolean>>({});
   const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [uploadProgressText, setUploadProgressText] = useState<string>('');
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [syncingAuth, setSyncingAuth] = useState(false);
 
   // Settings / Backup state
   const [settingsForm, setSettingsForm] = useState<ChannelSettings>(state.settings);
 
   useEffect(() => {
-    setChannelForm(state.channel);
+    if (!channelDirty) {
+      setChannelForm(state.channel);
+    }
     setSettingsForm(state.settings);
-  }, [state.channel, state.settings]);
+  }, [state.channel, state.settings, channelDirty]);
 
   const avatarPreview = sanitizeMediaSrc(
     channelForm.avatarBlobKey && previewUrls[channelForm.avatarBlobKey]
@@ -197,6 +227,60 @@ export function AdminDashboard({
     onClose();
   };
 
+  const handleGoogleSignIn = async () => {
+    setSyncingAuth(true);
+    try {
+      await signInAdminWithGoogle();
+      setNotice({ kind: 'ok', text: 'Connected to online cloud database.' });
+    } catch (err) {
+      setNotice({ kind: 'error', text: formatFriendlyFirebaseError(err) });
+    } finally {
+      setSyncingAuth(false);
+    }
+  };
+
+  const handleGoogleSignOut = async () => {
+    setSyncingAuth(true);
+    try {
+      await signOutAdmin();
+      setNotice({ kind: 'ok', text: 'Signed out of Google sync account.' });
+    } catch (err) {
+      setNotice({ kind: 'error', text: formatFriendlyFirebaseError(err) });
+    } finally {
+      setSyncingAuth(false);
+    }
+  };
+
+  const requireCloudAdmin = (): string | null => {
+    if (!authUser || !isAdminUser) {
+      setNotice({
+        kind: 'error',
+        text: `Please click "Sign in with Google" (${ADMIN_EMAIL}) above to save changes online.`,
+      });
+      return null;
+    }
+    return authUser.uid;
+  };
+
+  const handleSyncExistingToCloud = async () => {
+    const uid = requireCloudAdmin();
+    if (!uid) return;
+    setBusy(true);
+    try {
+      const synced = await syncFullStateToCloud(state, uid, null, (label) => {
+        setUploadProgressText(label);
+      });
+      await onStateChange(synced);
+      setChannelDirty(false);
+      setNotice({ kind: 'ok', text: 'All posts and channel info are now synced live online.' });
+    } catch (err) {
+      setNotice({ kind: 'error', text: formatFriendlyFirebaseError(err) });
+    } finally {
+      setUploadProgressText('');
+      setBusy(false);
+    }
+  };
+
   const getMediaSrc = (item: MediaItem) => {
     if (item.blobKey && previewUrls[item.blobKey]) return previewUrls[item.blobKey];
     if (item.blobKey && resolvedUrls[item.blobKey]) return resolvedUrls[item.blobKey];
@@ -205,18 +289,19 @@ export function AdminDashboard({
 
   const handleFilesSelected = async (files: FileList | File[]) => {
     if (!draft) return;
+    if (!requireCloudAdmin()) return;
+
     const fileArray = Array.from(files);
     if (fileArray.length === 0) return;
 
     const added: MediaItem[] = [];
-    const newPreviewUrls: Record<string, string> = {};
     const errors: string[] = [];
-    let storageWarning = false;
 
     setBusy(true);
     setUploadingMedia(true);
     try {
-      for (const file of fileArray) {
+      for (let i = 0; i < fileArray.length; i++) {
+        const file = fileArray[i];
         const detected = detectMediaFileInfo(file);
         if (!detected) {
           errors.push(`"${file.name}" is not a supported image or video.`);
@@ -229,39 +314,35 @@ export function AdminDashboard({
           continue;
         }
 
-        const blobKey = createId('blob');
-        const { blob, persisted } = await saveMediaBlob(blobKey, file, {
+        setUploadProgressText(`Uploading ${i + 1}/${fileArray.length}: ${file.name} (0%)`);
+        const uploaded = await uploadMediaToCloud(file, {
+          folder: 'posts',
+          fileName: file.name,
           mimeType: detected.mimeType,
-          name: file.name,
+          onProgress: (pct) => {
+            setUploadProgressText(`Uploading ${i + 1}/${fileArray.length}: ${file.name} (${pct}%)`);
+          },
         });
-        if (!persisted) storageWarning = true;
-        const objUrl = URL.createObjectURL(blob);
-        newPreviewUrls[blobKey] = objUrl;
 
         added.push({
           id: createId('media'),
           type: detected.type,
-          src: '',
-          blobKey,
+          src: uploaded.url,
+          storagePath: uploaded.storagePath,
           mimeType: detected.mimeType,
           name: file.name,
           size: file.size,
         });
       }
 
-      if (Object.keys(newPreviewUrls).length > 0) {
-        setPreviewUrls((prev) => ({ ...prev, ...newPreviewUrls }));
-      }
       if (added.length > 0) {
         setDraft((prev) => (prev ? { ...prev, media: [...prev.media, ...added] } : prev));
         setNotice({
           kind: errors.length > 0 ? 'error' : 'ok',
           text:
             errors.length > 0
-              ? `Added ${added.length} file${added.length === 1 ? '' : 's'}. Skipped: ${errors[0]}`
-              : storageWarning
-              ? `Added ${added.length} file${added.length === 1 ? '' : 's'} (session only — browser storage is restricted).`
-              : `Added ${added.length} file${added.length === 1 ? '' : 's'}.`,
+              ? `Uploaded ${added.length} file${added.length === 1 ? '' : 's'} online. Skipped: ${errors[0]}`
+              : `Uploaded ${added.length} file${added.length === 1 ? '' : 's'} to cloud storage.`,
         });
       } else if (errors.length > 0) {
         setNotice({ kind: 'error', text: errors.join(' ') });
@@ -269,9 +350,10 @@ export function AdminDashboard({
     } catch (err) {
       setNotice({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Failed to upload media.',
+        text: formatFriendlyFirebaseError(err),
       });
     } finally {
+      setUploadProgressText('');
       setUploadingMedia(false);
       setBusy(false);
     }
@@ -299,6 +381,8 @@ export function AdminDashboard({
   const handleSaveDraft = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!draft) return;
+    const uid = requireCloudAdmin();
+    if (!uid) return;
 
     if (!draft.text.trim() && draft.media.length === 0) {
       setNotice({ kind: 'error', text: 'Add a caption or at least one photo/video.' });
@@ -323,35 +407,37 @@ export function AdminDashboard({
 
     setBusy(true);
     try {
+      // Ensure channel/main exists in Firestore first if this is the very first cloud write
+      if (!hasCloudChannelDoc) {
+        await syncFullStateToCloud(state, uid, null);
+      }
+
+      await savePostCloud(savedPost, draft.isNew, uid, state.posts);
+
       let nextPosts: Post[];
       if (draft.isNew) {
         nextPosts = [...state.posts, savedPost];
       } else {
         nextPosts = state.posts.map((p) => (p.id === savedPost.id ? savedPost : p));
       }
-
-      // Keep only one pinned post at a time when pinning a post
       if (savedPost.pinned) {
         nextPosts = nextPosts.map((p) =>
           p.id === savedPost.id ? { ...p, pinned: true } : { ...p, pinned: false },
         );
       }
 
-      const nextState: ChannelState = {
-        ...state,
-        posts: nextPosts,
-      };
+      const nextState: ChannelState = { ...state, posts: nextPosts };
       await onStateChange(nextState);
       await onRefreshBlobUrls(nextState);
       setNotice({
         kind: 'ok',
-        text: draft.isNew ? 'Post published.' : 'Post updated.',
+        text: draft.isNew ? 'Post published live across all devices.' : 'Post updated live across all devices.',
       });
       setDraft(null);
     } catch (err) {
       setNotice({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Failed to save post.',
+        text: formatFriendlyFirebaseError(err),
       });
     } finally {
       setBusy(false);
@@ -359,27 +445,55 @@ export function AdminDashboard({
   };
 
   const handleTogglePin = async (postId: string) => {
+    const uid = requireCloudAdmin();
+    if (!uid) return;
     const target = state.posts.find((p) => p.id === postId);
     if (!target) return;
     const willPin = !target.pinned;
-    const nextPosts = state.posts.map((p) => {
-      if (p.id === postId) return { ...p, pinned: willPin };
-      if (willPin) return { ...p, pinned: false };
-      return p;
-    });
-    await onStateChange({ ...state, posts: nextPosts });
-    setNotice({ kind: 'ok', text: willPin ? 'Post pinned.' : 'Post unpinned.' });
+    setBusy(true);
+    try {
+      if (!hasCloudChannelDoc) {
+        await syncFullStateToCloud(state, uid, null);
+      }
+      await togglePinPostCloud(postId, willPin, state.posts, uid);
+      const nextPosts = state.posts.map((p) => {
+        if (p.id === postId) return { ...p, pinned: willPin };
+        if (willPin) return { ...p, pinned: false };
+        return p;
+      });
+      await onStateChange({ ...state, posts: nextPosts });
+      setNotice({ kind: 'ok', text: willPin ? 'Post pinned live.' : 'Post unpinned live.' });
+    } catch (err) {
+      setNotice({ kind: 'error', text: formatFriendlyFirebaseError(err) });
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleDeletePost = async (postId: string) => {
-    const nextPosts = state.posts.filter((p) => p.id !== postId);
-    await onStateChange({ ...state, posts: nextPosts });
-    setConfirmDeleteId(null);
-    setNotice({ kind: 'ok', text: 'Post deleted.' });
+    const uid = requireCloudAdmin();
+    if (!uid) return;
+    const target = state.posts.find((p) => p.id === postId);
+    if (!target) return;
+    setBusy(true);
+    try {
+      await deletePostCloud(target);
+      const nextPosts = state.posts.filter((p) => p.id !== postId);
+      await onStateChange({ ...state, posts: nextPosts });
+      setConfirmDeleteId(null);
+      setNotice({ kind: 'ok', text: 'Post deleted from all devices.' });
+    } catch (err) {
+      setNotice({ kind: 'error', text: formatFriendlyFirebaseError(err) });
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleAvatarUpload = async (file: File | undefined) => {
     if (!file) return;
+    const uid = requireCloudAdmin();
+    if (!uid) return;
+
     const detected = detectMediaFileInfo(file);
     if (!detected || detected.type !== 'image') {
       setNotice({ kind: 'error', text: 'Profile photo must be an image file.' });
@@ -393,19 +507,23 @@ export function AdminDashboard({
     setBusy(true);
     setUploadingAvatar(true);
     try {
+      // Compress non-GIF images to crisp 512px max before uploading online for fast loading on every device
+      let uploadBlob: Blob = file;
+      let uploadMime = detected.mimeType;
       const compactDataUrl = await createAvatarDataUrl(file, detected.mimeType);
-      const blobKey = compactDataUrl ? undefined : createId('avatar');
-      let nextAvatarSrc = compactDataUrl || '';
-
-      if (blobKey) {
-        const { blob } = await saveMediaBlob(blobKey, file, {
-          mimeType: detected.mimeType,
-          name: file.name,
-        });
-        const objUrl = URL.createObjectURL(blob);
-        setPreviewUrls((prev) => ({ ...prev, [blobKey]: objUrl }));
-        nextAvatarSrc = '';
+      if (compactDataUrl) {
+        const res = await fetch(compactDataUrl);
+        uploadBlob = await res.blob();
+        uploadMime = uploadBlob.type || detected.mimeType;
       }
+
+      const oldStoragePath = state.channel.avatarStoragePath;
+      const uploaded = await uploadMediaToCloud(uploadBlob, {
+        folder: 'avatars',
+        fileName: file.name || 'avatar.jpg',
+        mimeType: uploadMime,
+        onProgress: (pct) => setUploadProgressText(`Uploading profile photo (${pct}%)`),
+      });
 
       const updatedChannel: ChannelInfo = {
         ...state.channel,
@@ -413,21 +531,28 @@ export function AdminDashboard({
         description: channelForm.description,
         subscribers: Math.max(0, Math.floor(Number(channelForm.subscribers ?? state.channel.subscribers))),
         telegramUrl: channelForm.telegramUrl.trim() || state.channel.telegramUrl,
-        avatarSrc: nextAvatarSrc,
-        avatarBlobKey: blobKey,
+        avatarSrc: uploaded.url,
+        avatarStoragePath: uploaded.storagePath,
+        avatarBlobKey: undefined,
       };
+
+      await saveChannelCloud(updatedChannel, settingsForm, uid, hasCloudChannelDoc);
+      if (oldStoragePath && oldStoragePath !== uploaded.storagePath) {
+        void deleteMediaFromCloud(oldStoragePath);
+      }
 
       setChannelForm(updatedChannel);
       const nextState: ChannelState = { ...state, channel: updatedChannel };
       await onStateChange(nextState);
       await onRefreshBlobUrls(nextState);
-      setNotice({ kind: 'ok', text: 'Profile photo updated.' });
+      setNotice({ kind: 'ok', text: 'Profile photo updated globally across all devices.' });
     } catch (err) {
       setNotice({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Could not update profile photo.',
+        text: formatFriendlyFirebaseError(err),
       });
     } finally {
+      setUploadProgressText('');
       setUploadingAvatar(false);
       setBusy(false);
     }
@@ -435,25 +560,27 @@ export function AdminDashboard({
 
   const handleSaveChannel = async (e: React.FormEvent) => {
     e.preventDefault();
+    const uid = requireCloudAdmin();
+    if (!uid) return;
     setBusy(true);
     try {
-      const nextState: ChannelState = {
-        ...state,
-        channel: {
-          ...channelForm,
-          name: channelForm.name.trim() || 'La Flavor Hub',
-          description: channelForm.description.trim(),
-          subscribers: Math.max(0, Math.floor(Number(channelForm.subscribers || 0))),
-          telegramUrl: channelForm.telegramUrl.trim() || 'https://t.me/laflavorhub',
-        },
+      const updatedChannel: ChannelInfo = {
+        ...channelForm,
+        name: channelForm.name.trim() || 'La Flavor Hub',
+        description: channelForm.description.trim(),
+        subscribers: Math.max(0, Math.floor(Number(channelForm.subscribers || 0))),
+        telegramUrl: channelForm.telegramUrl.trim() || 'https://t.me/laflavorhub',
       };
+      await saveChannelCloud(updatedChannel, settingsForm, uid, hasCloudChannelDoc);
+      const nextState: ChannelState = { ...state, channel: updatedChannel };
       await onStateChange(nextState);
       await onRefreshBlobUrls(nextState);
-      setNotice({ kind: 'ok', text: 'Channel info updated.' });
+      setChannelDirty(false);
+      setNotice({ kind: 'ok', text: 'Channel info synced globally across all devices.' });
     } catch (err) {
       setNotice({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Failed to save channel info.',
+        text: formatFriendlyFirebaseError(err),
       });
     } finally {
       setBusy(false);
@@ -461,16 +588,27 @@ export function AdminDashboard({
   };
 
   const handleToggleReactionsEnabled = async () => {
+    const uid = requireCloudAdmin();
+    if (!uid) return;
     const nextEnabled = !settingsForm.reactionsEnabled;
-    setSettingsForm({ reactionsEnabled: nextEnabled });
-    await onStateChange({
-      ...state,
-      settings: { ...state.settings, reactionsEnabled: nextEnabled },
-    });
-    setNotice({
-      kind: 'ok',
-      text: nextEnabled ? 'Reactions enabled.' : 'Reactions disabled.',
-    });
+    const nextSettings: ChannelSettings = { ...settingsForm, reactionsEnabled: nextEnabled };
+    setBusy(true);
+    try {
+      await saveChannelCloud(state.channel, nextSettings, uid, hasCloudChannelDoc);
+      setSettingsForm(nextSettings);
+      await onStateChange({
+        ...state,
+        settings: nextSettings,
+      });
+      setNotice({
+        kind: 'ok',
+        text: nextEnabled ? 'Reactions enabled for everyone.' : 'Reactions disabled for everyone.',
+      });
+    } catch (err) {
+      setNotice({ kind: 'error', text: formatFriendlyFirebaseError(err) });
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleExportBackup = async () => {
@@ -504,40 +642,54 @@ export function AdminDashboard({
 
   const handleImportBackup = async (file: File | undefined) => {
     if (!file) return;
+    const uid = requireCloudAdmin();
+    if (!uid) return;
     setBusy(true);
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
       const restored = await importFullBackup(parsed);
-      await onStateChange(restored);
-      await onRefreshBlobUrls(restored);
+      const cloudSyncedState = await syncFullStateToCloud(
+        restored,
+        uid,
+        state.posts,
+        (label) => setUploadProgressText(label),
+      );
+      await onStateChange(cloudSyncedState);
+      await onRefreshBlobUrls(cloudSyncedState);
+      setChannelDirty(false);
       setNotice({
         kind: 'ok',
-        text: `Backup imported (${restored.posts.length} posts restored).`,
+        text: `Backup imported & synced online (${cloudSyncedState.posts.length} posts).`,
       });
     } catch (err) {
       setNotice({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Could not import backup file.',
+        text: formatFriendlyFirebaseError(err),
       });
     } finally {
+      setUploadProgressText('');
       setBusy(false);
     }
   };
 
   const handleResetDefaults = async () => {
+    const uid = requireCloudAdmin();
+    if (!uid) return;
     setBusy(true);
     try {
       await clearAllMediaBlobs();
       const seed = createSeedState();
-      await onStateChange(seed);
-      await onRefreshBlobUrls(seed);
+      const cloudSeeded = await syncFullStateToCloud(seed, uid, state.posts);
+      await onStateChange(cloudSeeded);
+      await onRefreshBlobUrls(cloudSeeded);
+      setChannelDirty(false);
       setConfirmReset(false);
-      setNotice({ kind: 'ok', text: 'Channel restored to default sample posts.' });
+      setNotice({ kind: 'ok', text: 'Channel restored to default sample posts across all devices.' });
     } catch (err) {
       setNotice({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Failed to reset channel.',
+        text: formatFriendlyFirebaseError(err),
       });
     } finally {
       setBusy(false);
@@ -679,6 +831,73 @@ export function AdminDashboard({
         </div>
       </header>
 
+      {/* Cloud Sync Auth Bar (inside hidden admin only — never visible on public site) */}
+      <div className="bg-[var(--tg-surface-subtle)] border-b border-[var(--tg-border)] px-3 sm:px-6 py-2.5 shrink-0">
+        <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm">
+          {!authUser ? (
+            <>
+              <span className="flex items-center gap-2 text-[var(--tg-text-secondary)] font-medium">
+                <CloudOff className="w-4 h-4 text-[var(--tg-danger)] shrink-0" />
+                Sign in with Google ({ADMIN_EMAIL}) to publish changes globally across all devices
+              </span>
+              <button
+                type="button"
+                disabled={syncingAuth}
+                onClick={() => void handleGoogleSignIn()}
+                className="h-8 px-3.5 rounded-lg bg-[var(--tg-accent)] hover:bg-[var(--tg-accent-hover)] text-white text-xs font-semibold cursor-pointer whitespace-nowrap disabled:opacity-60"
+              >
+                {syncingAuth ? 'Signing in…' : 'Sign in with Google'}
+              </button>
+            </>
+          ) : !isAdminUser ? (
+            <>
+              <span className="flex items-center gap-2 text-[var(--tg-danger)] font-medium">
+                <CloudOff className="w-4 h-4 shrink-0" />
+                Signed in as {authUser.email} — switch to {ADMIN_EMAIL} to edit globally
+              </span>
+              <button
+                type="button"
+                disabled={syncingAuth}
+                onClick={() => void handleGoogleSignIn()}
+                className="h-8 px-3 rounded-lg border border-[var(--tg-border)] bg-[var(--tg-surface)] text-xs font-semibold text-[var(--tg-text)] hover:bg-[var(--tg-surface-subtle)] cursor-pointer whitespace-nowrap"
+              >
+                Switch Account
+              </button>
+            </>
+          ) : !hasCloudChannelDoc ? (
+            <>
+              <span className="flex items-center gap-2 text-[var(--tg-text)] font-medium">
+                <Cloud className="w-4 h-4 text-[var(--tg-accent)] shrink-0" />
+                Connected as {authUser.email} — push current posts to initialize the online database
+              </span>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleSyncExistingToCloud()}
+                className="h-8 px-3.5 rounded-lg bg-[var(--tg-accent)] hover:bg-[var(--tg-accent-hover)] text-white text-xs font-semibold cursor-pointer whitespace-nowrap disabled:opacity-60"
+              >
+                {busy ? uploadProgressText || 'Syncing…' : 'Sync Existing Posts to Cloud'}
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="flex items-center gap-2 text-[var(--tg-success)] font-medium">
+                <Cloud className="w-4 h-4 shrink-0" />
+                {cloudSynced ? `Live cloud sync active · ${authUser.email}` : `Connecting to cloud · ${authUser.email}`}
+              </span>
+              <button
+                type="button"
+                disabled={syncingAuth}
+                onClick={() => void handleGoogleSignOut()}
+                className="text-xs font-medium text-[var(--tg-text-muted)] hover:text-[var(--tg-text)] cursor-pointer whitespace-nowrap"
+              >
+                Sign out
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
       {/* Notice Banner */}
       {notice && (
         <div
@@ -808,14 +1027,16 @@ export function AdminDashboard({
                     />
                     <ImagePlus className="w-7 h-7 mx-auto mb-2 text-[var(--tg-accent)]" />
                     <p className="text-sm font-medium text-[var(--tg-text)] mb-1">
-                      {uploadingMedia ? 'Uploading files…' : 'Drop photos or videos here'}
+                      {uploadingMedia
+                        ? uploadProgressText || 'Uploading files online…'
+                        : 'Drop photos or videos here'}
                     </p>
                     <p className="text-xs text-[var(--tg-text-muted)] mb-3">
-                      Tap anywhere here or select multiple files for a Telegram-style album
+                      Stored online in cloud storage for every device · Telegram-style album
                     </p>
                     <span className="inline-flex items-center gap-2 h-9 px-4 rounded-xl bg-[var(--tg-accent)] hover:bg-[var(--tg-accent-hover)] text-white text-xs font-semibold transition-colors">
                       <Upload className="w-3.5 h-3.5" />
-                      {uploadingMedia ? 'Processing…' : 'Choose Files'}
+                      {uploadingMedia ? 'Uploading…' : 'Choose Files'}
                     </span>
                   </label>
 
@@ -1231,15 +1452,27 @@ export function AdminDashboard({
                     disabled={busy}
                     onClick={() => {
                       void (async () => {
-                        const updatedChannel: ChannelInfo = {
-                          ...channelForm,
-                          avatarSrc: DEFAULT_AVATAR_URL,
-                          avatarBlobKey: undefined,
-                        };
-                        setChannelForm(updatedChannel);
-                        await onStateChange({ ...state, channel: updatedChannel });
-                        await onRefreshBlobUrls({ ...state, channel: updatedChannel });
-                        setNotice({ kind: 'ok', text: 'Default profile photo restored.' });
+                        const uid = requireCloudAdmin();
+                        if (!uid) return;
+                        setBusy(true);
+                        try {
+                          const updatedChannel: ChannelInfo = {
+                            ...channelForm,
+                            avatarSrc: DEFAULT_AVATAR_URL,
+                            avatarStoragePath: undefined,
+                            avatarBlobKey: undefined,
+                          };
+                          await saveChannelCloud(updatedChannel, settingsForm, uid, hasCloudChannelDoc);
+                          setChannelForm(updatedChannel);
+                          setChannelDirty(false);
+                          await onStateChange({ ...state, channel: updatedChannel });
+                          await onRefreshBlobUrls({ ...state, channel: updatedChannel });
+                          setNotice({ kind: 'ok', text: 'Default profile photo restored globally.' });
+                        } catch (err) {
+                          setNotice({ kind: 'error', text: formatFriendlyFirebaseError(err) });
+                        } finally {
+                          setBusy(false);
+                        }
                       })();
                     }}
                     className="h-9 px-3.5 rounded-xl border border-[var(--tg-border)] text-xs font-medium text-[var(--tg-text-secondary)] hover:text-[var(--tg-text)] transition-colors cursor-pointer disabled:opacity-60"
@@ -1262,7 +1495,10 @@ export function AdminDashboard({
                     type="text"
                     required
                     value={channelForm.name}
-                    onChange={(e) => setChannelForm({ ...channelForm, name: e.target.value })}
+                    onChange={(e) => {
+                      setChannelDirty(true);
+                      setChannelForm({ ...channelForm, name: e.target.value });
+                    }}
                     className="w-full h-11 px-3.5 rounded-xl bg-[var(--tg-surface-subtle)] border border-[var(--tg-border)] text-sm text-[var(--tg-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tg-accent)]"
                   />
                 </div>
@@ -1279,12 +1515,13 @@ export function AdminDashboard({
                     type="number"
                     min={0}
                     value={channelForm.subscribers}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      setChannelDirty(true);
                       setChannelForm({
                         ...channelForm,
                         subscribers: Math.max(0, Math.floor(Number(e.target.value || 0))),
-                      })
-                    }
+                      });
+                    }}
                     className="w-full h-11 px-3.5 rounded-xl bg-[var(--tg-surface-subtle)] border border-[var(--tg-border)] text-sm text-[var(--tg-text)] tabular-nums focus:outline-none focus:ring-2 focus:ring-[var(--tg-accent)]"
                   />
                 </div>
@@ -1302,9 +1539,10 @@ export function AdminDashboard({
                   type="url"
                   required
                   value={channelForm.telegramUrl}
-                  onChange={(e) =>
-                    setChannelForm({ ...channelForm, telegramUrl: e.target.value })
-                  }
+                  onChange={(e) => {
+                    setChannelDirty(true);
+                    setChannelForm({ ...channelForm, telegramUrl: e.target.value });
+                  }}
                   placeholder="https://t.me/yourchannel"
                   className="w-full h-11 px-3.5 rounded-xl bg-[var(--tg-surface-subtle)] border border-[var(--tg-border)] text-sm text-[var(--tg-text)] focus:outline-none focus:ring-2 focus:ring-[var(--tg-accent)]"
                 />
@@ -1321,9 +1559,10 @@ export function AdminDashboard({
                   id="channel-description"
                   rows={3}
                   value={channelForm.description}
-                  onChange={(e) =>
-                    setChannelForm({ ...channelForm, description: e.target.value })
-                  }
+                  onChange={(e) => {
+                    setChannelDirty(true);
+                    setChannelForm({ ...channelForm, description: e.target.value });
+                  }}
                   className="w-full p-3.5 rounded-xl bg-[var(--tg-surface-subtle)] border border-[var(--tg-border)] text-sm text-[var(--tg-text)] leading-relaxed focus:outline-none focus:ring-2 focus:ring-[var(--tg-accent)] resize-y"
                 />
               </div>
@@ -1377,7 +1616,7 @@ export function AdminDashboard({
                     Export &amp; Import Backup
                   </h3>
                   <p className="text-sm text-[var(--tg-text-secondary)] mt-1">
-                    Posts, settings, and uploaded photos/videos are saved permanently in your browser. Export a complete JSON backup anytime to save or transfer across devices.
+                    Posts, settings, and uploaded photos/videos sync online automatically across every device and browser. Export a JSON backup anytime for an extra copy.
                   </p>
                 </div>
 

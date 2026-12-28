@@ -16,6 +16,7 @@ import type {
   ReactionEmoji,
   VisitorReactionsMap,
 } from './types/channel';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   getMediaBlob,
   loadChannelState,
@@ -23,6 +24,11 @@ import {
   saveChannelState,
   saveVisitorReactions,
 } from './lib/db';
+import {
+  applyVisitorReactionCloud,
+  subscribeChannelAndPosts,
+} from './lib/cloudStore';
+import { auth, checkIsAdminUser, formatFriendlyFirebaseError } from './lib/firebase';
 import {
   formatCount,
   formatDateDivider,
@@ -63,6 +69,10 @@ export default function App() {
   const [shareCopied, setShareCopied] = useState(false);
   const [toastText, setToastText] = useState<string | null>(null);
   const [adminOpen, setAdminOpen] = useState<boolean>(() => shouldOpenAdminFromUrl());
+  const [hasCloudChannelDoc, setHasCloudChannelDoc] = useState<boolean>(false);
+  const [cloudSynced, setCloudSynced] = useState<boolean>(false);
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [isAdminUser, setIsAdminUser] = useState<boolean>(false);
 
   const showToast = useCallback((text: string) => {
     setToastText(text);
@@ -115,18 +125,51 @@ export default function App() {
     setResolvedUrls(Object.fromEntries(cache.entries()));
   }, []);
 
-  // Load saved channel data & visitor reactions on boot
+  // Track Firebase Auth readiness & admin role for the hidden dashboard
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setAuthUser(user);
+      if (!user) {
+        setIsAdminUser(false);
+        return;
+      }
+      void checkIsAdminUser(user).then((ok) => {
+        setIsAdminUser(ok);
+      });
+    });
+    return unsub;
+  }, []);
+
+  // Load cached state for instant boot, then subscribe live to centralized Firestore database
   useEffect(() => {
     let mounted = true;
     (async () => {
       const loaded = await loadChannelState();
       if (!mounted) return;
-      setChannelState(loaded);
+      setChannelState((curr) => curr ?? loaded);
       setVisitorReactions(loadVisitorReactions());
       await refreshBlobUrls(loaded);
     })();
+
+    const unsubscribeCloud = subscribeChannelAndPosts(
+      (snap) => {
+        if (!mounted) return;
+        setHasCloudChannelDoc(snap.hasChannelDoc);
+        setCloudSynced(true);
+        if (snap.hasChannelDoc || snap.hasPosts) {
+          setChannelState(snap.state);
+          void refreshBlobUrls(snap.state);
+        }
+      },
+      (err) => {
+        if (!mounted) return;
+        console.error('Real-time sync error:', err);
+      },
+    );
+
     return () => {
       mounted = false;
+      unsubscribeCloud();
       for (const url of objectUrlsRef.current.values()) {
         URL.revokeObjectURL(url);
       }
@@ -396,10 +439,13 @@ export default function App() {
   );
 
   // Allow visitors to add, remove, or change their reaction anytime (1 active reaction per post per visitor)
+  // Updates optimistically locally and commits atomically to Firestore so all devices update in real time
   const handleSelectReaction = useCallback(
     async (postId: string, emoji: ReactionEmoji) => {
       if (!channelState || !channelState.settings.reactionsEnabled) return;
 
+      const prevState = channelState;
+      const prevVisitorMap = visitorReactions;
       const currentSelected = visitorReactions[postId] ?? [];
       const previousEmoji = currentSelected.length > 0 ? currentSelected[0] : null;
       const isRemoving = previousEmoji === emoji;
@@ -415,7 +461,6 @@ export default function App() {
         if (post.id !== postId) return post;
         const nextReactions = { ...post.reactions };
 
-        // Remove previous reaction if toggling off or switching to a different emoji
         if (previousEmoji) {
           const prevCount = Math.max(0, (nextReactions[previousEmoji] ?? 0) - 1);
           if (prevCount > 0) {
@@ -425,7 +470,6 @@ export default function App() {
           }
         }
 
-        // Increment newly selected emoji if adding or switching
         if (!isRemoving) {
           nextReactions[emoji] = (nextReactions[emoji] ?? 0) + 1;
         }
@@ -439,8 +483,20 @@ export default function App() {
       const nextState: ChannelState = { ...channelState, posts: nextPosts };
       setChannelState(nextState);
       await saveChannelState(nextState);
+
+      if (hasCloudChannelDoc) {
+        try {
+          await applyVisitorReactionCloud(postId, previousEmoji, emoji, isRemoving);
+        } catch (err) {
+          // Roll back optimistic change if server rejected it
+          setChannelState(prevState);
+          setVisitorReactions(prevVisitorMap);
+          saveVisitorReactions(prevVisitorMap);
+          showToast(formatFriendlyFirebaseError(err));
+        }
+      }
     },
-    [channelState, visitorReactions],
+    [channelState, visitorReactions, hasCloudChannelDoc, showToast],
   );
 
   // Sync document title dynamically with channel name
@@ -1021,6 +1077,10 @@ export default function App() {
         <AdminDashboard
           state={channelState}
           resolvedUrls={resolvedUrls}
+          hasCloudChannelDoc={hasCloudChannelDoc}
+          cloudSynced={cloudSynced}
+          authUser={authUser}
+          isAdminUser={isAdminUser}
           onStateChange={handlePersistState}
           onRefreshBlobUrls={refreshBlobUrls}
           onClose={handleCloseAdmin}

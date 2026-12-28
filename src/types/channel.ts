@@ -19,8 +19,9 @@ export type ReactionCounts = Partial<Record<ReactionEmoji, number>>;
 export interface MediaItem {
   id: string;
   type: 'image' | 'video';
-  src: string; // URL path (e.g. /src/assets/...) or empty when resolved from IndexedDB blobKey
-  blobKey?: string; // Key in IndexedDB media store for uploaded files up to 20MB
+  src: string; // Public HTTPS URL (Firebase Storage), /src/assets/..., or empty when resolved from IndexedDB blobKey
+  storagePath?: string; // Firebase Storage path for online uploaded files
+  blobKey?: string; // Legacy key in IndexedDB media store (for local backups / migration)
   mimeType: string;
   name: string;
   size?: number;
@@ -39,6 +40,7 @@ export interface Post {
 export interface ChannelInfo {
   name: string;
   avatarSrc: string;
+  avatarStoragePath?: string;
   avatarBlobKey?: string;
   description: string;
   subscribers: number;

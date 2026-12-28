@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Film, ImageOff, Maximize2 } from 'lucide-react';
 import type { MediaItem } from '../types/channel';
 import { sanitizeMediaSrc } from '../lib/formatters';
@@ -29,6 +29,27 @@ interface TileProps {
 
 function MediaTile({ item, src, aspectClass, onClick, roundedClass = '' }: TileProps) {
   const [failed, setFailed] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+    setLoaded(false);
+  }, [src]);
+
+  // Cloud or local media blob still downloading — render sleek shimmer instead of error icon
+  const isPending = !src && Boolean(item.mediaId || item.blobKey);
+  if (isPending) {
+    return (
+      <div
+        className={`relative w-full overflow-hidden tg-shimmer ${aspectClass} ${roundedClass} flex items-center justify-center`}
+        aria-label={`Loading ${item.type}`}
+      >
+        {item.type === 'video' && (
+          <Film className="w-6 h-6 text-[var(--tg-text-muted)] opacity-45" />
+        )}
+      </div>
+    );
+  }
 
   if (!src || failed) {
     return (
@@ -64,9 +85,9 @@ function MediaTile({ item, src, aspectClass, onClick, roundedClass = '' }: TileP
           type="button"
           onClick={onClick}
           aria-label={`Open ${item.name || 'video'} full screen`}
-          className="absolute top-2 right-2 w-8 h-8 rounded-full bg-black/55 text-white flex items-center justify-center opacity-90 hover:opacity-100 hover:bg-black/75 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+          className="absolute top-2 right-2 w-9 h-9 rounded-full bg-black/55 text-white flex items-center justify-center opacity-90 hover:opacity-100 hover:bg-black/75 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
         >
-          <Maximize2 className="w-3.5 h-3.5" />
+          <Maximize2 className="w-4 h-4" />
         </button>
       </div>
     );
@@ -79,13 +100,18 @@ function MediaTile({ item, src, aspectClass, onClick, roundedClass = '' }: TileP
       className={`relative block w-full overflow-hidden bg-[var(--tg-surface-subtle)] ${aspectClass} ${roundedClass} group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tg-accent)]`}
       aria-label={`View ${item.name || 'photo'} full screen`}
     >
+      {!loaded && <div className="absolute inset-0 tg-shimmer" aria-hidden="true" />}
       <img
         src={src}
         alt={item.name || 'La Flavor Hub media'}
         loading="lazy"
+        decoding="async"
         referrerPolicy="no-referrer"
+        onLoad={() => setLoaded(true)}
         onError={() => setFailed(true)}
-        className="w-full h-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.02]"
+        className={`w-full h-full object-cover transition-all duration-300 ease-out group-hover:scale-[1.02] ${
+          loaded ? 'opacity-100' : 'opacity-0'
+        }`}
       />
     </button>
   );

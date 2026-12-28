@@ -203,14 +203,19 @@ export function Lightbox({
                 : undefined,
           }}
         >
-          {current.type === 'video' ? (
+          {!src ? (
+            <div className="flex flex-col items-center gap-3 text-white/75 py-16">
+              <div className="w-9 h-9 rounded-full border-2 border-white/80 border-t-transparent animate-spin" />
+              <span className="text-sm font-medium">Loading media…</span>
+            </div>
+          ) : current.type === 'video' ? (
             <video
               key={current.id}
               src={src}
               controls
               autoPlay
               playsInline
-              className="max-h-[75vh] max-w-full rounded-lg shadow-2xl"
+              className="max-h-[75dvh] max-w-full rounded-lg shadow-2xl"
             />
           ) : (
             <img
@@ -223,7 +228,7 @@ export function Lightbox({
               className={`rounded-lg shadow-2xl transition-transform duration-200 ease-out select-none ${
                 zoomed
                   ? 'scale-150 cursor-zoom-out max-w-none max-h-none'
-                  : 'max-h-[76vh] max-w-full object-contain cursor-zoom-in'
+                  : 'max-h-[76dvh] max-w-full object-contain cursor-zoom-in'
               }`}
             />
           )}

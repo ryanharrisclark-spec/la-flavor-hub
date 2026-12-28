@@ -69,6 +69,9 @@ body,
   font-family: var(--font-body);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  overflow-x: clip;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
 }
 
 .font-display {
@@ -199,13 +202,34 @@ body,
   animation: slideInLeft 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+@keyframes shimmerSweep {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.tg-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--tg-surface-subtle) 25%,
+    var(--tg-border) 50%,
+    var(--tg-surface-subtle) 75%
+  );
+  background-size: 200% 100%;
+  animation: shimmerSweep 1.35s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-fade-slide-up,
   .animate-pop-in,
   .animate-pin-pulse,
   .animate-fade-in,
   .animate-sheet-up,
-  .animate-drawer-left {
+  .animate-drawer-left,
+  .tg-shimmer {
     animation: none !important;
   }
 }
@@ -229,8 +253,8 @@ select,
   touch-action: manipulation;
 }
 
-/* Prevent iOS Safari unwanted auto-zoom on input focus */
-@media (max-width: 768px) {
+/* Prevent iOS Safari & iPadOS unwanted auto-zoom on input focus */
+@media (max-width: 1024px) {
   input:not([type="checkbox"]):not([type="radio"]):not([type="file"]),
   textarea,
   select {

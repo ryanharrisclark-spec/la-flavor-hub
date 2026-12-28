@@ -85,12 +85,6 @@ export function formatFriendlyFirebaseError(error: unknown): string {
     const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
     return `Domain "${host}" needs to be added to Firebase Authentication Authorized Domains.`;
   }
-  if (raw.includes('storage/unauthorized') || raw.includes('storage/retry-limit-exceeded')) {
-    return 'Cloud media upload permission denied. Make sure Firebase Storage is enabled and rules allow admin uploads.';
-  }
-  if (raw.includes('storage/unknown') || raw.includes('storage/bucket-not-found')) {
-    return 'Firebase Storage bucket is not active yet. Enable Storage in the Firebase console to upload photos/videos online.';
-  }
   if (raw.includes('Missing or insufficient permissions') || raw.includes('permission-denied')) {
     return 'Permission denied. Make sure you are signed in with the authorized admin Google account.';
   }
@@ -137,5 +131,3 @@ export async function checkIsAdminUser(user: User | null): Promise<boolean> {
     return false;
   }
 }
-
-void testConnection();

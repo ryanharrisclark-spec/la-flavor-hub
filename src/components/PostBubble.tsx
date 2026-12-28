@@ -64,7 +64,7 @@ export function PostBubble({
   return (
     <article
       id={`post-${post.id}`}
-      className={`relative w-full max-w-[560px] rounded-[16px] bg-[var(--tg-bubble)] text-[var(--tg-text)] tg-bubble-tail transition-all duration-200 hover:brightness-[1.005] ${
+      className={`relative w-full min-w-0 max-w-[560px] rounded-[16px] bg-[var(--tg-bubble)] text-[var(--tg-text)] tg-bubble-tail transition-shadow duration-200 ${
         isHighlighted ? 'animate-pin-pulse' : ''
       }`}
       style={{
@@ -127,7 +127,7 @@ export function PostBubble({
               type="button"
               onClick={() => onSharePost(post)}
               aria-label="Share this post"
-              className="inline-flex items-center gap-1.5 h-7 -ml-1.5 px-2 rounded-lg text-[var(--tg-text-muted)] hover:text-[var(--tg-accent)] hover:bg-[var(--tg-accent-soft)] transition-colors cursor-pointer active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tg-accent)]"
+              className="inline-flex items-center gap-1.5 h-8 sm:h-7 -ml-1.5 px-2.5 rounded-lg text-[var(--tg-text-muted)] hover:text-[var(--tg-accent)] hover:bg-[var(--tg-accent-soft)] transition-colors cursor-pointer active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tg-accent)]"
             >
               <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
               <span className="text-[12px] font-medium">Share</span>

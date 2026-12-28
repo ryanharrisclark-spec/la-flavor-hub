@@ -252,12 +252,16 @@ export function subscribeChannelAndPosts(
   let latestPosts: Post[] = [];
   const createdAtMap = new Map<string, Timestamp>();
 
+  let channelErrored = false;
+  let postsErrored = false;
+
   const emitIfReady = () => {
     if (!channelLoaded || !postsLoaded) return;
+    if (channelErrored && postsErrored) return;
     const state: ChannelState = {
       channel: latestChannel,
       settings: latestSettings,
-      posts: hasChannelDoc || latestPosts.length > 0 ? latestPosts : seed.posts,
+      posts: latestPosts,
     };
     if (hasChannelDoc || latestPosts.length > 0) {
       void saveChannelState(state);
@@ -308,6 +312,7 @@ export function subscribeChannelAndPosts(
     },
     (error) => {
       channelLoaded = true;
+      channelErrored = true;
       if (onError) onError(error);
       try {
         handleFirestoreError(error, OperationType.GET, `${CHANNEL_COLLECTION}/${CHANNEL_DOC_ID}`);
@@ -364,6 +369,7 @@ export function subscribeChannelAndPosts(
     },
     (error) => {
       postsLoaded = true;
+      postsErrored = true;
       if (onError) onError(error);
       try {
         handleFirestoreError(error, OperationType.LIST, POSTS_COLLECTION);
@@ -523,11 +529,13 @@ export async function fetchCloudMediaAsBlob(
 
     const totalChunks = Math.max(0, Math.floor(data.chunkCount ?? expectedChunkCount ?? 0));
     if (totalChunks > 0) {
+      const chunkSnaps = await Promise.all(
+        Array.from({ length: totalChunks }, (_, i) =>
+          getDoc(doc(db, MEDIA_COLLECTION, mediaId, CHUNKS_SUBCOLLECTION, `chunk_${i}`)),
+        ),
+      );
       const parts: string[] = [];
-      for (let i = 0; i < totalChunks; i++) {
-        const chunkSnap = await getDoc(
-          doc(db, MEDIA_COLLECTION, mediaId, CHUNKS_SUBCOLLECTION, `chunk_${i}`),
-        );
+      for (const chunkSnap of chunkSnaps) {
         if (!chunkSnap.exists()) return null;
         const cData = chunkSnap.data() as { data?: string };
         if (typeof cData.data !== 'string') return null;

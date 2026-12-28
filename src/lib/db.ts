@@ -14,8 +14,16 @@ const DB_VERSION = 1;
 const STORE_STATE = 'state';
 const STORE_MEDIA = 'media';
 const STATE_KEY = 'channel_state';
-const STATE_BACKUP_LS_KEY = 'lfh_channel_state_v1';
+const STATE_BACKUP_LS_KEY = 'lfh_channel_state_v2';
+const LEGACY_STATE_BACKUP_LS_KEY = 'lfh_channel_state_v1';
 const VISITOR_REACTIONS_KEY = 'lfh_visitor_reactions_v1';
+
+interface CachedCloudEnvelope {
+  version: 2;
+  source: 'cloud';
+  syncedAt: number;
+  state: ChannelState;
+}
 
 interface StoredMediaRecord {
   buffer: ArrayBuffer;
@@ -129,6 +137,14 @@ function normalizeState(raw: ChannelState): ChannelState {
         typeof raw?.channel?.avatarSrc === 'string'
           ? raw.channel.avatarSrc
           : seed.channel.avatarSrc,
+      avatarMediaId:
+        typeof raw?.channel?.avatarMediaId === 'string'
+          ? raw.channel.avatarMediaId
+          : undefined,
+      avatarStoragePath:
+        typeof raw?.channel?.avatarStoragePath === 'string'
+          ? raw.channel.avatarStoragePath
+          : undefined,
       avatarBlobKey: raw?.channel?.avatarBlobKey,
       description:
         typeof raw?.channel?.description === 'string'
@@ -153,63 +169,108 @@ function normalizeState(raw: ChannelState): ChannelState {
 
 function saveStateToLocalStorage(state: ChannelState): void {
   try {
-    localStorage.setItem(STATE_BACKUP_LS_KEY, JSON.stringify(state));
+    localStorage.removeItem(LEGACY_STATE_BACKUP_LS_KEY);
+    const envelope: CachedCloudEnvelope = {
+      version: 2,
+      source: 'cloud',
+      syncedAt: Date.now(),
+      state,
+    };
+    localStorage.setItem(STATE_BACKUP_LS_KEY, JSON.stringify(envelope));
   } catch {
-    // Ignore localStorage quota limits when avatar data URL is large
+    // Ignore localStorage quota limits
   }
 }
 
-function loadStateFromLocalStorage(): ChannelState | null {
+/**
+ * Synchronously reads the last verified cloud snapshot so returning visitors see
+ * up-to-date content instantly with zero spinner, while brand-new devices return null
+ * (never flashing old sample seed data).
+ */
+export function loadVerifiedCloudCacheSync(): ChannelState | null {
   try {
+    // Purge legacy v1 cache that could hold pre-cloud sample seed posts
+    if (localStorage.getItem(LEGACY_STATE_BACKUP_LS_KEY) !== null) {
+      localStorage.removeItem(LEGACY_STATE_BACKUP_LS_KEY);
+    }
     const raw = localStorage.getItem(STATE_BACKUP_LS_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as ChannelState;
-    if (parsed && parsed.channel && Array.isArray(parsed.posts)) {
-      return normalizeState(parsed);
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-export async function loadChannelState(): Promise<ChannelState> {
-  try {
-    const db = await openDB();
-    const raw = await new Promise<ChannelState | undefined>((resolve, reject) => {
-      const tx = db.transaction(STORE_STATE, 'readonly');
-      const store = tx.objectStore(STORE_STATE);
-      const req = store.get(STATE_KEY);
-      req.onsuccess = () => resolve(req.result as ChannelState | undefined);
-      req.onerror = () => reject(req.error);
-    });
-
-    if (raw) {
-      const normalized = normalizeState(raw);
+    const parsed = JSON.parse(raw) as Partial<CachedCloudEnvelope>;
+    if (
+      parsed &&
+      parsed.version === 2 &&
+      parsed.source === 'cloud' &&
+      parsed.state?.channel &&
+      Array.isArray(parsed.state.posts)
+    ) {
+      const normalized = normalizeState(parsed.state);
       memoryState = normalized;
       return normalized;
     }
-
-    const fromLs = loadStateFromLocalStorage();
-    if (fromLs) {
-      memoryState = fromLs;
-      void saveChannelState(fromLs);
-      return fromLs;
-    }
-
-    const seeded = normalizeState(createSeedState());
-    memoryState = seeded;
-    await saveChannelState(seeded);
-    return seeded;
+    return null;
   } catch {
-    const fromLs = loadStateFromLocalStorage();
-    if (fromLs) {
-      memoryState = fromLs;
-      return fromLs;
+    return null;
+  }
+}
+
+export async function clearCachedChannelState(): Promise<void> {
+  memoryState = null;
+  try {
+    localStorage.removeItem(LEGACY_STATE_BACKUP_LS_KEY);
+    localStorage.removeItem(STATE_BACKUP_LS_KEY);
+  } catch {
+    // Ignore
+  }
+  try {
+    const db = await openDB();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(STORE_STATE, 'readwrite');
+      tx.objectStore(STORE_STATE).delete(STATE_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore
+  }
+}
+
+export async function loadChannelState(): Promise<ChannelState | null> {
+  const fromLs = loadVerifiedCloudCacheSync();
+  if (fromLs) {
+    return fromLs;
+  }
+
+  try {
+    const db = await openDB();
+    const raw = await new Promise<unknown>((resolve, reject) => {
+      const tx = db.transaction(STORE_STATE, 'readonly');
+      const store = tx.objectStore(STORE_STATE);
+      const req = store.get(STATE_KEY);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+
+    if (
+      raw &&
+      typeof raw === 'object' &&
+      'version' in raw &&
+      (raw as CachedCloudEnvelope).version === 2 &&
+      (raw as CachedCloudEnvelope).source === 'cloud' &&
+      (raw as CachedCloudEnvelope).state?.channel
+    ) {
+      const normalized = normalizeState((raw as CachedCloudEnvelope).state);
+      memoryState = normalized;
+      saveStateToLocalStorage(normalized);
+      return normalized;
     }
-    const fallback = memoryState ? normalizeState(memoryState) : normalizeState(createSeedState());
-    memoryState = fallback;
-    return fallback;
+
+    // Legacy unsynced record: purge so stale seed content never flashes
+    if (raw) {
+      void clearCachedChannelState();
+    }
+    return null;
+  } catch {
+    return memoryState ? normalizeState(memoryState) : null;
   }
 }
 
@@ -220,9 +281,15 @@ export async function saveChannelState(state: ChannelState): Promise<void> {
 
   try {
     const db = await openDB();
+    const envelope: CachedCloudEnvelope = {
+      version: 2,
+      source: 'cloud',
+      syncedAt: Date.now(),
+      state: normalized,
+    };
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_STATE, 'readwrite');
-      tx.objectStore(STORE_STATE).put(normalized, STATE_KEY);
+      tx.objectStore(STORE_STATE).put(envelope, STATE_KEY);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error || new Error('Failed to save channel data.'));
     });

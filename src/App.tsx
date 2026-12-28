@@ -20,6 +20,7 @@ import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   getMediaBlob,
   loadChannelState,
+  loadVerifiedCloudCacheSync,
   loadVisitorReactions,
   saveChannelState,
   saveVisitorReactions,
@@ -53,9 +54,13 @@ function shouldOpenAdminFromUrl(): boolean {
 }
 
 export default function App() {
-  const [channelState, setChannelState] = useState<ChannelState | null>(null);
+  const [channelState, setChannelState] = useState<ChannelState | null>(() =>
+    loadVerifiedCloudCacheSync(),
+  );
   const [resolvedUrls, setResolvedUrls] = useState<Record<string, string>>({});
-  const [visitorReactions, setVisitorReactions] = useState<VisitorReactionsMap>({});
+  const [visitorReactions, setVisitorReactions] = useState<VisitorReactionsMap>(() =>
+    loadVisitorReactions(),
+  );
   const [lightboxState, setLightboxState] = useState<{ post: Post; index: number } | null>(
     null,
   );
@@ -72,6 +77,8 @@ export default function App() {
   const [adminOpen, setAdminOpen] = useState<boolean>(() => shouldOpenAdminFromUrl());
   const [hasCloudChannelDoc, setHasCloudChannelDoc] = useState<boolean>(false);
   const [cloudSynced, setCloudSynced] = useState<boolean>(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const [syncAttempt, setSyncAttempt] = useState<number>(0);
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [isAdminUser, setIsAdminUser] = useState<boolean>(false);
 
@@ -95,7 +102,9 @@ export default function App() {
     lastTime: 0,
   });
 
-  // Resolve cloud Firestore mediaIds & local IndexedDB blobKeys to browser object URLs
+  const cloudSettledRef = useRef(false);
+
+  // Resolve cloud Firestore mediaIds & local IndexedDB blobKeys in parallel for fast rendering
   const refreshBlobUrls = useCallback(async (state: ChannelState) => {
     const neededLocalKeys = new Set<string>();
     const neededCloudItems = new Map<string, number | undefined>();
@@ -117,39 +126,41 @@ export default function App() {
     }
 
     const cache = objectUrlsRef.current;
+    let changed = false;
 
     for (const [key, url] of cache.entries()) {
       if (!neededLocalKeys.has(key) && !neededCloudItems.has(key)) {
         URL.revokeObjectURL(url);
         cache.delete(key);
+        changed = true;
       }
     }
 
-    let changed = false;
+    const missingLocal = Array.from(neededLocalKeys).filter((key) => !cache.has(key));
+    const missingCloud = Array.from(neededCloudItems.entries()).filter(
+      ([mediaId]) => !cache.has(mediaId),
+    );
 
-    for (const key of neededLocalKeys) {
-      if (!cache.has(key)) {
-        const blob = await getMediaBlob(key);
-        if (blob) {
-          cache.set(key, URL.createObjectURL(blob));
-          changed = true;
-        }
-      }
+    if (missingLocal.length > 0 || missingCloud.length > 0) {
+      await Promise.all([
+        ...missingLocal.map(async (key) => {
+          const blob = await getMediaBlob(key);
+          if (blob && !cache.has(key)) {
+            cache.set(key, URL.createObjectURL(blob));
+            changed = true;
+          }
+        }),
+        ...missingCloud.map(async ([mediaId, chunkCount]) => {
+          const blob = await fetchCloudMediaAsBlob(mediaId, chunkCount);
+          if (blob && !cache.has(mediaId)) {
+            cache.set(mediaId, URL.createObjectURL(blob));
+            changed = true;
+          }
+        }),
+      ]);
     }
 
-    for (const [mediaId, chunkCount] of neededCloudItems.entries()) {
-      if (!cache.has(mediaId)) {
-        const blob = await fetchCloudMediaAsBlob(mediaId, chunkCount);
-        if (blob) {
-          cache.set(mediaId, URL.createObjectURL(blob));
-          changed = true;
-        }
-      }
-    }
-
-    if (changed || Object.keys(cache).length === 0) {
-      setResolvedUrls(Object.fromEntries(cache.entries()));
-    } else {
+    if (changed) {
       setResolvedUrls(Object.fromEntries(cache.entries()));
     }
   }, []);
@@ -169,42 +180,58 @@ export default function App() {
     return unsub;
   }, []);
 
-  // Load cached state for instant boot, then subscribe live to centralized Firestore database
+  // Resolve cached media immediately on returning devices, and always subscribe live to Firestore.
+  // Brand-new devices NEVER flash old sample seed content — they see a clean skeleton until Firestore answers.
   useEffect(() => {
     let mounted = true;
-    (async () => {
-      const loaded = await loadChannelState();
-      if (!mounted) return;
-      setChannelState((curr) => curr ?? loaded);
-      setVisitorReactions(loadVisitorReactions());
-      await refreshBlobUrls(loaded);
-    })();
+    cloudSettledRef.current = false;
+    setCloudError(null);
+
+    if (channelState) {
+      void refreshBlobUrls(channelState);
+    } else {
+      void (async () => {
+        const cached = await loadChannelState();
+        if (!mounted || cloudSettledRef.current || !cached) return;
+        setChannelState((curr) => curr ?? cached);
+        await refreshBlobUrls(cached);
+      })();
+    }
 
     const unsubscribeCloud = subscribeChannelAndPosts(
       (snap) => {
         if (!mounted) return;
+        cloudSettledRef.current = true;
         setHasCloudChannelDoc(snap.hasChannelDoc);
         setCloudSynced(true);
-        if (snap.hasChannelDoc || snap.hasPosts) {
-          setChannelState(snap.state);
-          void refreshBlobUrls(snap.state);
-        }
+        setCloudError(null);
+        setChannelState(snap.state);
+        void refreshBlobUrls(snap.state);
       },
       (err) => {
         if (!mounted) return;
         console.error('Real-time sync error:', err);
+        setCloudError(formatFriendlyFirebaseError(err));
       },
     );
 
     return () => {
       mounted = false;
       unsubscribeCloud();
-      for (const url of objectUrlsRef.current.values()) {
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshBlobUrls, syncAttempt]);
+
+  // Revoke object URLs strictly on full unmount so retries keep loaded media intact
+  useEffect(() => {
+    const urls = objectUrlsRef.current;
+    return () => {
+      for (const url of urls.values()) {
         URL.revokeObjectURL(url);
       }
-      objectUrlsRef.current.clear();
+      urls.clear();
     };
-  }, [refreshBlobUrls]);
+  }, []);
 
   // Listen to URL hash changes (#admin, #post-<id>), Ctrl+Shift+A / Cmd+Shift+A, and '/' quick search
   useEffect(() => {
@@ -536,17 +563,90 @@ export default function App() {
   }, [channelState?.channel.name]);
 
   if (!channelState) {
+    if (cloudError) {
+      return (
+        <div className="h-[100dvh] w-full flex items-center justify-center bg-[var(--tg-bg)] p-6 text-center">
+          <div
+            className="w-full max-w-sm rounded-2xl bg-[var(--tg-surface)] border border-[var(--tg-border)] p-6 space-y-3"
+            style={{ boxShadow: 'var(--tg-shadow-bubble)' }}
+          >
+            <h1 className="font-display text-lg font-bold text-[var(--tg-text)]">
+              Unable to load channel
+            </h1>
+            <p className="text-sm text-[var(--tg-text-secondary)] leading-relaxed">
+              {cloudError}
+            </p>
+            <button
+              type="button"
+              onClick={() => setSyncAttempt((n) => n + 1)}
+              className="mt-2 h-11 px-6 rounded-xl bg-[var(--tg-accent)] hover:bg-[var(--tg-accent-hover)] text-white text-sm font-semibold transition-colors cursor-pointer active:scale-[0.98]"
+            >
+              Try Again
+            </button>
+          </div>
+        </div>
+      );
+    }
+
     return (
-      <div className="h-[100dvh] w-full flex items-center justify-center bg-[var(--tg-bg)] text-[var(--tg-text-muted)]">
-        <div className="flex flex-col items-center gap-3">
-          <div className="w-10 h-10 rounded-full border-2 border-[var(--tg-accent)] border-t-transparent animate-spin" />
-          <span className="text-sm font-medium">Loading channel…</span>
+      <div
+        className="h-[100dvh] w-full flex bg-[var(--tg-bg)] text-[var(--tg-text)] overflow-hidden pl-safe pr-safe"
+        aria-busy="true"
+        aria-label="Loading channel"
+      >
+        {/* Desktop Sidebar Skeleton */}
+        <aside className="hidden lg:flex lg:w-[320px] xl:w-[360px] 2xl:w-[392px] shrink-0 flex-col bg-[var(--tg-surface)] border-r border-[var(--tg-border)] h-full p-7 items-center gap-4 pt-safe">
+          <div className="w-28 h-28 rounded-full tg-shimmer" />
+          <div className="h-5 w-40 rounded-lg tg-shimmer" />
+          <div className="h-3.5 w-24 rounded-md tg-shimmer" />
+          <div className="w-full h-11 rounded-xl tg-shimmer mt-2" />
+          <div className="w-full border-t border-[var(--tg-border)] pt-5 mt-2 space-y-2.5">
+            <div className="h-3 w-20 rounded tg-shimmer" />
+            <div className="h-3.5 w-full rounded tg-shimmer" />
+            <div className="h-3.5 w-5/6 rounded tg-shimmer" />
+            <div className="h-3.5 w-2/3 rounded tg-shimmer" />
+          </div>
+        </aside>
+
+        {/* Main Column Skeleton */}
+        <div className="flex-1 flex flex-col min-w-0 h-full">
+          <header className="h-14 sm:h-16 bg-[var(--tg-surface)] border-b border-[var(--tg-border)] px-3 sm:px-5 flex items-center justify-between gap-3 pt-safe shrink-0">
+            <div className="flex items-center gap-3 min-w-0 flex-1">
+              <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-full tg-shimmer shrink-0 lg:hidden" />
+              <div className="space-y-1.5 min-w-0">
+                <div className="h-4 w-32 rounded tg-shimmer" />
+                <div className="h-3 w-20 rounded tg-shimmer" />
+              </div>
+            </div>
+            <div className="w-9 h-9 rounded-full tg-shimmer shrink-0" />
+          </header>
+
+          <main className="flex-1 overflow-hidden tg-wallpaper">
+            <div className="max-w-[780px] mx-auto px-3 sm:px-6 lg:px-8 pt-6 space-y-4">
+              <div className="flex justify-center">
+                <div className="h-6 w-24 rounded-full tg-shimmer opacity-70" />
+              </div>
+              <div className="w-full max-w-[460px] rounded-[16px] bg-[var(--tg-bubble)] border border-[var(--tg-bubble-border)] p-4 space-y-3">
+                <div className="h-44 w-full rounded-xl tg-shimmer" />
+                <div className="h-3.5 w-4/5 rounded tg-shimmer" />
+                <div className="h-3.5 w-3/5 rounded tg-shimmer" />
+              </div>
+              <div className="w-full max-w-[380px] rounded-[16px] bg-[var(--tg-bubble)] border border-[var(--tg-bubble-border)] p-4 space-y-2.5">
+                <div className="h-3.5 w-1/3 rounded tg-shimmer" />
+                <div className="h-3.5 w-full rounded tg-shimmer" />
+                <div className="h-3.5 w-2/3 rounded tg-shimmer" />
+              </div>
+            </div>
+          </main>
         </div>
       </div>
     );
   }
 
   const { channel, settings } = channelState;
+  const avatarMediaPending = Boolean(
+    channel.avatarMediaId && !resolvedUrls[channel.avatarMediaId],
+  );
   const avatarSrc = sanitizeMediaSrc(
     channel.avatarMediaId && resolvedUrls[channel.avatarMediaId]
       ? resolvedUrls[channel.avatarMediaId]
@@ -608,6 +708,8 @@ export default function App() {
               referrerPolicy="no-referrer"
               className="w-full h-full object-cover"
             />
+          ) : avatarMediaPending ? (
+            <div className="w-full h-full tg-shimmer" aria-hidden="true" />
           ) : (
             <div className="w-full h-full flex items-center justify-center font-display font-bold text-3xl text-[var(--tg-accent)]">
               {channel.name.charAt(0).toUpperCase()}
@@ -752,6 +854,8 @@ export default function App() {
                     referrerPolicy="no-referrer"
                     className="w-full h-full object-cover"
                   />
+                ) : avatarMediaPending ? (
+                  <div className="w-full h-full tg-shimmer" aria-hidden="true" />
                 ) : (
                   <div className="w-full h-full flex items-center justify-center font-display font-bold text-base text-[var(--tg-accent)]">
                     {channel.name.charAt(0).toUpperCase()}
@@ -889,7 +993,7 @@ export default function App() {
             <button
               type="button"
               onClick={scrollToPinnedPost}
-              className="w-full px-3 sm:px-5 py-2 border-t border-[var(--tg-border)] bg-[var(--tg-surface)] hover:bg-[var(--tg-surface-subtle)] transition-colors flex items-center gap-2.5 text-left cursor-pointer"
+              className="w-full px-3 sm:px-5 py-1.5 sm:py-2 border-t border-[var(--tg-border)] bg-[var(--tg-surface)] hover:bg-[var(--tg-surface-subtle)] transition-colors flex items-center gap-2.5 text-left cursor-pointer"
               aria-label="Scroll to pinned message"
             >
               <div className="w-7 h-7 rounded-lg bg-[var(--tg-accent-soft)] text-[var(--tg-accent)] flex items-center justify-center shrink-0">
@@ -1007,7 +1111,7 @@ export default function App() {
             onClick={() => (showScrollBottom ? scrollToLatest(true) : scrollToTop())}
             aria-label={showScrollBottom ? 'Scroll to latest post' : 'Scroll to top'}
             title={showScrollBottom ? 'Jump to latest' : 'Back to top'}
-            className="fixed lg:absolute right-3.5 sm:right-6 bottom-[78px] z-20 w-11 h-11 rounded-full bg-[var(--tg-surface-elevated)] border border-[var(--tg-border)] text-[var(--tg-text-secondary)] hover:text-[var(--tg-accent)] flex items-center justify-center transition-all cursor-pointer animate-pop-in active:scale-95"
+            className="fixed lg:absolute right-3.5 sm:right-6 bottom-[74px] z-20 w-11 h-11 rounded-full bg-[var(--tg-surface-elevated)] border border-[var(--tg-border)] text-[var(--tg-text-secondary)] hover:text-[var(--tg-accent)] flex items-center justify-center transition-all cursor-pointer animate-pop-in active:scale-95"
             style={{ boxShadow: 'var(--tg-shadow-pop)' }}
           >
             {showScrollBottom ? (
@@ -1025,10 +1129,10 @@ export default function App() {
               href={telegramHref}
               target="_blank"
               rel="noopener noreferrer"
-              className="w-full h-11 rounded-xl bg-[var(--tg-accent)] hover:bg-[var(--tg-accent-hover)] text-white font-display font-semibold text-sm flex items-center justify-center gap-2 transition-colors active:scale-[0.99]"
+              className="w-full h-10 sm:h-11 rounded-xl bg-[var(--tg-accent)] hover:bg-[var(--tg-accent-hover)] text-white font-display font-semibold text-sm flex items-center justify-center gap-2 transition-colors active:scale-[0.99]"
             >
               <Send className="w-4 h-4" />
-              <span>Join {channel.name}</span>
+              <span className="truncate">Join {channel.name}</span>
             </a>
           </div>
         </footer>
@@ -1091,12 +1195,14 @@ export default function App() {
         />
       )}
 
-      {/* Subtle floating confirmation toast */}
+      {/* Subtle floating confirmation toast (positioned cleanly clear of scroll button) */}
       {toastText && (
         <div
           role="status"
           aria-live="polite"
-          className="fixed left-1/2 bottom-[78px] z-[70] px-4 py-2 rounded-full bg-[#17212B]/92 dark:bg-[#243447]/95 text-white text-xs font-medium backdrop-blur-md whitespace-nowrap animate-toast-in pointer-events-none"
+          className={`fixed left-1/2 z-[70] px-4 py-2 rounded-full bg-[#17212B]/92 dark:bg-[#243447]/95 text-white text-xs font-medium backdrop-blur-md whitespace-nowrap animate-toast-in pointer-events-none transition-[bottom] duration-150 ${
+            showScrollBottom || showScrollTop ? 'bottom-[130px]' : 'bottom-[74px]'
+          }`}
           style={{ boxShadow: 'var(--tg-shadow-pop)' }}
         >
           {toastText}

@@ -197,6 +197,7 @@ export function AdminDashboard({
       if (e.key === 'Escape') {
         if (draft) {
           setDraft(null);
+          setMediaUrlInput('');
         } else {
           onClose();
         }
@@ -497,6 +498,7 @@ export function AdminDashboard({
         text: draft.isNew ? 'Post published live across all devices.' : 'Post updated live across all devices.',
       });
       setDraft(null);
+      setMediaUrlInput('');
     } catch (err) {
       setNotice({
         kind: 'error',
@@ -860,7 +862,14 @@ export function AdminDashboard({
         <div className="flex items-center gap-3 min-w-0">
           <button
             type="button"
-            onClick={() => (draft ? setDraft(null) : onClose())}
+            onClick={() => {
+              if (draft) {
+                setDraft(null);
+                setMediaUrlInput('');
+              } else {
+                onClose();
+              }
+            }}
             className="w-10 h-10 rounded-full flex items-center justify-center text-[var(--tg-text-secondary)] hover:text-[var(--tg-text)] hover:bg-[var(--tg-surface-subtle)] transition-colors cursor-pointer shrink-0"
             aria-label={draft ? 'Back to posts' : 'Back to channel'}
           >
@@ -1321,7 +1330,10 @@ export function AdminDashboard({
               <div className="flex items-center justify-end gap-3">
                 <button
                   type="button"
-                  onClick={() => setDraft(null)}
+                  onClick={() => {
+                    setDraft(null);
+                    setMediaUrlInput('');
+                  }}
                   className="h-11 px-5 rounded-xl border border-[var(--tg-border)] text-sm font-medium text-[var(--tg-text-secondary)] hover:bg-[var(--tg-surface)] transition-colors cursor-pointer"
                 >
                   Cancel
@@ -1387,11 +1399,14 @@ export function AdminDashboard({
                       >
                         {thumb && (
                           <div className="w-full sm:w-20 h-36 sm:h-20 rounded-xl overflow-hidden bg-[var(--tg-surface-subtle)] shrink-0">
-                            {thumb.type === 'video' ? (
+                            {!thumbSrc && Boolean(thumb.mediaId || thumb.blobKey) ? (
+                              <div className="w-full h-full tg-shimmer" aria-hidden="true" />
+                            ) : thumb.type === 'video' ? (
                               <video
                                 src={thumbSrc}
                                 className="w-full h-full object-cover"
                                 muted
+                                playsInline
                                 preload="metadata"
                               />
                             ) : (
@@ -1548,6 +1563,7 @@ export function AdminDashboard({
                         if (!uid) return;
                         setBusy(true);
                         try {
+                          const oldMediaId = state.channel.avatarMediaId;
                           const updatedChannel: ChannelInfo = {
                             ...channelForm,
                             avatarSrc: DEFAULT_AVATAR_URL,
@@ -1556,6 +1572,9 @@ export function AdminDashboard({
                             avatarBlobKey: undefined,
                           };
                           await saveChannelCloud(updatedChannel, settingsForm, uid, hasCloudChannelDoc);
+                          if (oldMediaId) {
+                            void deleteCloudMedia(oldMediaId, 0);
+                          }
                           setChannelForm(updatedChannel);
                           setChannelDirty(false);
                           await onStateChange({ ...state, channel: updatedChannel });

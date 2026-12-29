@@ -33,6 +33,8 @@ import {
   fetchCloudMediaAsBlob,
   fetchLatestChannelPage,
   fetchOlderPostsPage,
+  isCloudQuotaBackoffActive,
+  markCloudQuotaBackoff,
   resetMediaQuotaBackoff,
 } from './lib/cloudStore';
 import {
@@ -40,6 +42,7 @@ import {
   auth,
   checkIsAdminUser,
   formatFriendlyFirebaseError,
+  isQuotaExceededError,
 } from './lib/firebase';
 import {
   formatCount,
@@ -139,11 +142,26 @@ export default function App() {
 
   const cloudSettledRef = useRef(false);
 
-  // Fetch a single media item on demand (used by IntersectionObserver lazy loader and lightbox)
+  // Fetch a single media item on demand (used by IntersectionObserver lazy loader, click-to-load videos, and lightbox)
   const requestMediaItem = useCallback(async (item: MediaItem) => {
     const cache = objectUrlsRef.current;
     const key = item.mediaId || item.blobKey;
     if (!key || cache.has(key)) return;
+
+    if (item.mediaId && isCloudQuotaBackoffActive()) {
+      const localFallback = await getMediaBlob(item.mediaId);
+      if (localFallback && !cache.has(key)) {
+        cache.set(key, URL.createObjectURL(localFallback));
+        setResolvedUrls(Object.fromEntries(cache.entries()));
+        return;
+      }
+      if (item.type === 'video') {
+        showToast(
+          'Daily free traffic limit reached. Videos will load after midnight Pacific time.',
+        );
+      }
+      return;
+    }
 
     const blob = item.mediaId
       ? await fetchCloudMediaAsBlob(item.mediaId, item.chunkCount)
@@ -155,7 +173,7 @@ export default function App() {
       cache.set(key, URL.createObjectURL(blob));
       setResolvedUrls(Object.fromEntries(cache.entries()));
     }
-  }, []);
+  }, [showToast]);
 
   // Resolve channel avatar + newest visible posts immediately so above-the-fold renders fast
   // while older off-screen posts lazy-load automatically via IntersectionObserver.
@@ -181,7 +199,10 @@ export default function App() {
       for (const m of post.media) {
         if (m.mediaId) {
           referencedKeys.add(m.mediaId);
-          if (idx < immediateLimit) {
+          // Check IndexedDB cache for all media (zero Firestore reads);
+          // only eagerly fetch uncached IMAGES for the newest posts — videos load on click.
+          priorityLocal.add(m.mediaId);
+          if (idx < immediateLimit && m.type !== 'video') {
             priorityCloud.set(m.mediaId, m.chunkCount);
           }
         } else if (m.blobKey) {
@@ -205,27 +226,31 @@ export default function App() {
     }
 
     const missingLocal = Array.from(priorityLocal).filter((key) => !cache.has(key));
-    const missingCloud = Array.from(priorityCloud.entries()).filter(
-      ([mediaId]) => !cache.has(mediaId),
-    );
-
-    if (missingLocal.length > 0 || missingCloud.length > 0) {
-      await Promise.all([
-        ...missingLocal.map(async (key) => {
+    if (missingLocal.length > 0) {
+      await Promise.all(
+        missingLocal.map(async (key) => {
           const blob = await getMediaBlob(key);
           if (blob && !cache.has(key)) {
             cache.set(key, URL.createObjectURL(blob));
             changed = true;
           }
         }),
-        ...missingCloud.map(async ([mediaId, chunkCount]) => {
+      );
+    }
+
+    const missingCloud = Array.from(priorityCloud.entries()).filter(
+      ([mediaId]) => !cache.has(mediaId),
+    );
+    if (missingCloud.length > 0) {
+      await Promise.all(
+        missingCloud.map(async ([mediaId, chunkCount]) => {
           const blob = await fetchCloudMediaAsBlob(mediaId, chunkCount);
           if (blob && !cache.has(mediaId)) {
             cache.set(mediaId, URL.createObjectURL(blob));
             changed = true;
           }
         }),
-      ]);
+      );
     }
 
     if (changed) {
@@ -285,6 +310,19 @@ export default function App() {
       };
     }
 
+    // Skip automatic network call while a known daily quota cooldown is active
+    if (!manual && isCloudQuotaBackoffActive()) {
+      cloudSettledRef.current = true;
+      if (!hasLocalState) {
+        setCloudError(
+          'This channel has temporarily reached its daily free traffic limit. It resets automatically at midnight Pacific time.',
+        );
+      }
+      return () => {
+        mounted = false;
+      };
+    }
+
     if (manual) {
       resetMediaQuotaBackoff();
       setRefreshing(true);
@@ -320,7 +358,12 @@ export default function App() {
         if (!mounted) return;
         cloudSettledRef.current = true;
         if (timeoutId !== undefined) window.clearTimeout(timeoutId);
-        console.error('Channel fetch error:', err);
+        if (isQuotaExceededError(err)) {
+          markCloudQuotaBackoff();
+          console.warn('Channel fetch paused: daily free Firestore read limit reached.');
+        } else {
+          console.error('Channel fetch error:', err);
+        }
         const friendly = formatFriendlyFirebaseError(err, 'visitor');
         if (hasLocalState) {
           // Keep showing cached posts seamlessly — never replace them with an error screen

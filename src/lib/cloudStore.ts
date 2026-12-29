@@ -667,11 +667,43 @@ export async function uploadMediaToCloud(
   };
 }
 
+const QUOTA_BACKOFF_LS_KEY = 'lfh_quota_backoff_until_v1';
+const QUOTA_BACKOFF_MS = 5 * 60 * 1000; // 5 minutes
 const inFlightMedia = new Map<string, Promise<Blob | null>>();
 let mediaQuotaBlockedUntil = 0;
 
+function readPersistedQuotaBackoff(): number {
+  try {
+    const raw = localStorage.getItem(QUOTA_BACKOFF_LS_KEY);
+    const parsed = raw ? Number(raw) : 0;
+    return Number.isFinite(parsed) ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function isCloudQuotaBackoffActive(): boolean {
+  const until = Math.max(mediaQuotaBlockedUntil, readPersistedQuotaBackoff());
+  return Date.now() < until;
+}
+
+export function markCloudQuotaBackoff(durationMs = QUOTA_BACKOFF_MS): void {
+  const until = Date.now() + durationMs;
+  mediaQuotaBlockedUntil = Math.max(mediaQuotaBlockedUntil, until);
+  try {
+    localStorage.setItem(QUOTA_BACKOFF_LS_KEY, String(until));
+  } catch {
+    // Ignore localStorage quota issues
+  }
+}
+
 export function resetMediaQuotaBackoff(): void {
   mediaQuotaBlockedUntil = 0;
+  try {
+    localStorage.removeItem(QUOTA_BACKOFF_LS_KEY);
+  } catch {
+    // Ignore
+  }
 }
 
 /**
@@ -686,7 +718,7 @@ export async function fetchCloudMediaAsBlob(
   const cached = await getMediaBlob(mediaId);
   if (cached) return cached;
 
-  if (Date.now() < mediaQuotaBlockedUntil) {
+  if (isCloudQuotaBackoffActive()) {
     return null;
   }
 
@@ -735,10 +767,11 @@ export async function fetchCloudMediaAsBlob(
       return null;
     } catch (error) {
       if (isQuotaExceededError(error)) {
-        // Back off for 60s so we don't spam a quota-exhausted database
-        mediaQuotaBlockedUntil = Date.now() + 60_000;
+        markCloudQuotaBackoff();
+        console.warn('Cloud media paused due to daily free traffic limit:', mediaId);
+      } else {
+        console.error('Failed to fetch cloud media:', mediaId, error);
       }
-      console.error('Failed to fetch cloud media:', mediaId, error);
       return null;
     } finally {
       inFlightMedia.delete(mediaId);

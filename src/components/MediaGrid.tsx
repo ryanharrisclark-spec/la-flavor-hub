@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Film, ImageOff, Maximize2 } from 'lucide-react';
+import { Film, ImageOff, Loader2, Maximize2, Play } from 'lucide-react';
 import type { MediaItem } from '../types/channel';
 import { sanitizeMediaSrc } from '../lib/formatters';
 
@@ -39,18 +39,21 @@ function MediaTile({
 }: TileProps) {
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [requestingVideo, setRequestingVideo] = useState(false);
   const pendingRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setFailed(false);
     setLoaded(false);
+    setRequestingVideo(false);
   }, [src]);
 
-  // Cloud or local media blob still downloading — render sleek shimmer and lazily request when near viewport
+  // Cloud or local media blob still downloading — render sleek shimmer and lazily request images when near viewport.
+  // Videos wait for an explicit tap so scrolling past large chunked videos doesn't burn Firestore read units.
   const isPending = !src && Boolean(item.mediaId || item.blobKey);
 
   useEffect(() => {
-    if (!isPending || !onRequestMedia) return;
+    if (!isPending || !onRequestMedia || item.type === 'video') return;
     const node = pendingRef.current;
     if (!node || typeof IntersectionObserver === 'undefined') {
       onRequestMedia(item);
@@ -70,16 +73,39 @@ function MediaTile({
   }, [isPending, item, onRequestMedia]);
 
   if (isPending) {
+    if (item.type === 'video') {
+      return (
+        <button
+          type="button"
+          onClick={() => {
+            if (!onRequestMedia || requestingVideo) return;
+            setRequestingVideo(true);
+            onRequestMedia(item);
+            window.setTimeout(() => setRequestingVideo(false), 12000);
+          }}
+          className={`relative w-full overflow-hidden bg-[#121B24] hover:bg-[#17232F] transition-colors ${aspectClass} ${roundedClass} flex flex-col items-center justify-center gap-2 text-white cursor-pointer group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--tg-accent)]`}
+          aria-label={`Load video ${item.name || ''}`}
+        >
+          <div className="w-12 h-12 rounded-full bg-white/15 group-hover:bg-[var(--tg-accent)]/90 transition-colors flex items-center justify-center backdrop-blur-xs">
+            {requestingVideo ? (
+              <Loader2 className="w-5 h-5 animate-spin" />
+            ) : (
+              <Play className="w-5 h-5 ml-0.5 fill-current" />
+            )}
+          </div>
+          <span className="text-xs font-medium text-white/85 px-3 truncate max-w-full">
+            {requestingVideo ? 'Loading video…' : item.name || 'Tap to load video'}
+          </span>
+        </button>
+      );
+    }
+
     return (
       <div
         ref={pendingRef}
         className={`relative w-full overflow-hidden tg-shimmer ${aspectClass} ${roundedClass} flex items-center justify-center`}
         aria-label={`Loading ${item.type}`}
-      >
-        {item.type === 'video' && (
-          <Film className="w-6 h-6 text-[var(--tg-text-muted)] opacity-45" />
-        )}
-      </div>
+      />
     );
   }
 

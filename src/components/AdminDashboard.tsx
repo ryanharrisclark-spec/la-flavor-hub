@@ -475,7 +475,7 @@ export function AdminDashboard({
     try {
       // Ensure channel/main exists in Firestore first only when confirmed synced and missing
       if (cloudSynced && !hasCloudChannelDoc) {
-        await syncFullStateToCloud(state, uid, null);
+        await saveChannelCloud(state.channel, state.settings, uid, false);
       }
 
       await savePostCloud(savedPost, draft.isNew, uid, state.posts);
@@ -520,7 +520,7 @@ export function AdminDashboard({
     setBusy(true);
     try {
       if (cloudSynced && !hasCloudChannelDoc) {
-        await syncFullStateToCloud(state, uid, null);
+        await saveChannelCloud(state.channel, state.settings, uid, false);
       }
       await togglePinPostCloud(postId, willPin, state.posts, uid);
       const nextPosts = state.posts.map((p) => {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Film, ImageOff, Maximize2 } from 'lucide-react';
 import type { MediaItem } from '../types/channel';
 import { sanitizeMediaSrc } from '../lib/formatters';
@@ -7,6 +7,7 @@ interface MediaGridProps {
   items: MediaItem[];
   resolvedUrls: Record<string, string>;
   onOpenViewer: (index: number) => void;
+  onRequestMedia?: (item: MediaItem) => void;
 }
 
 function getItemSrc(item: MediaItem, resolvedUrls: Record<string, string>): string {
@@ -24,23 +25,54 @@ interface TileProps {
   src: string;
   aspectClass: string;
   onClick: () => void;
+  onRequestMedia?: (item: MediaItem) => void;
   roundedClass?: string;
 }
 
-function MediaTile({ item, src, aspectClass, onClick, roundedClass = '' }: TileProps) {
+function MediaTile({
+  item,
+  src,
+  aspectClass,
+  onClick,
+  onRequestMedia,
+  roundedClass = '',
+}: TileProps) {
   const [failed, setFailed] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const pendingRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setFailed(false);
     setLoaded(false);
   }, [src]);
 
-  // Cloud or local media blob still downloading — render sleek shimmer instead of error icon
+  // Cloud or local media blob still downloading — render sleek shimmer and lazily request when near viewport
   const isPending = !src && Boolean(item.mediaId || item.blobKey);
+
+  useEffect(() => {
+    if (!isPending || !onRequestMedia) return;
+    const node = pendingRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') {
+      onRequestMedia(item);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          onRequestMedia(item);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '450px 0px' },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [isPending, item, onRequestMedia]);
+
   if (isPending) {
     return (
       <div
+        ref={pendingRef}
         className={`relative w-full overflow-hidden tg-shimmer ${aspectClass} ${roundedClass} flex items-center justify-center`}
         aria-label={`Loading ${item.type}`}
       >
@@ -121,7 +153,12 @@ function MediaTile({ item, src, aspectClass, onClick, roundedClass = '' }: TileP
  * Telegram-style adaptive photo/video collage grid supporting unlimited media items.
  * Never truncates or limits posts to 2 files.
  */
-export function MediaGrid({ items, resolvedUrls, onOpenViewer }: MediaGridProps) {
+export function MediaGrid({
+  items,
+  resolvedUrls,
+  onOpenViewer,
+  onRequestMedia,
+}: MediaGridProps) {
   if (!items || items.length === 0) return null;
 
   const count = items.length;
@@ -137,6 +174,7 @@ export function MediaGrid({ items, resolvedUrls, onOpenViewer }: MediaGridProps)
           src={src}
           aspectClass={item.type === 'video' ? 'aspect-video' : 'max-h-[460px] aspect-[4/3]'}
           onClick={() => onOpenViewer(0)}
+          onRequestMedia={onRequestMedia}
         />
       </div>
     );
@@ -153,6 +191,7 @@ export function MediaGrid({ items, resolvedUrls, onOpenViewer }: MediaGridProps)
             src={getItemSrc(item, resolvedUrls)}
             aspectClass="aspect-[4/4]"
             onClick={() => onOpenViewer(idx)}
+            onRequestMedia={onRequestMedia}
           />
         ))}
       </div>
@@ -169,6 +208,7 @@ export function MediaGrid({ items, resolvedUrls, onOpenViewer }: MediaGridProps)
             src={getItemSrc(items[0], resolvedUrls)}
             aspectClass="h-full"
             onClick={() => onOpenViewer(0)}
+            onRequestMedia={onRequestMedia}
           />
         </div>
         <MediaTile
@@ -176,12 +216,14 @@ export function MediaGrid({ items, resolvedUrls, onOpenViewer }: MediaGridProps)
           src={getItemSrc(items[1], resolvedUrls)}
           aspectClass="h-full"
           onClick={() => onOpenViewer(1)}
+          onRequestMedia={onRequestMedia}
         />
         <MediaTile
           item={items[2]}
           src={getItemSrc(items[2], resolvedUrls)}
           aspectClass="h-full"
           onClick={() => onOpenViewer(2)}
+          onRequestMedia={onRequestMedia}
         />
       </div>
     );
@@ -198,6 +240,7 @@ export function MediaGrid({ items, resolvedUrls, onOpenViewer }: MediaGridProps)
             src={getItemSrc(item, resolvedUrls)}
             aspectClass="aspect-[4/3]"
             onClick={() => onOpenViewer(idx)}
+            onRequestMedia={onRequestMedia}
           />
         ))}
       </div>
@@ -257,6 +300,7 @@ export function MediaGrid({ items, resolvedUrls, onOpenViewer }: MediaGridProps)
                     : 'aspect-square'
                 }
                 onClick={() => onOpenViewer(globalIdx)}
+                onRequestMedia={onRequestMedia}
               />
             );
           })}

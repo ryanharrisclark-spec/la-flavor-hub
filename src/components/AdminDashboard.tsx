@@ -471,8 +471,8 @@ export function AdminDashboard({
 
     setBusy(true);
     try {
-      // Ensure channel/main exists in Firestore first if this is the very first cloud write
-      if (!hasCloudChannelDoc) {
+      // Ensure channel/main exists in Firestore first only when confirmed synced and missing
+      if (cloudSynced && !hasCloudChannelDoc) {
         await syncFullStateToCloud(state, uid, null);
       }
 
@@ -517,7 +517,7 @@ export function AdminDashboard({
     const willPin = !target.pinned;
     setBusy(true);
     try {
-      if (!hasCloudChannelDoc) {
+      if (cloudSynced && !hasCloudChannelDoc) {
         await syncFullStateToCloud(state, uid, null);
       }
       await togglePinPostCloud(postId, willPin, state.posts, uid);

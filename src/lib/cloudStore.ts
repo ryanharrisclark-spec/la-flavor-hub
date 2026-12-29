@@ -29,6 +29,7 @@ import {
   OperationType,
   db,
   handleFirestoreError,
+  isQuotaExceededError,
 } from './firebase';
 import { getMediaBlob, saveChannelState, saveMediaBlob } from './db';
 import { compressImageForCloud, createId } from './formatters';
@@ -220,14 +221,18 @@ function blobToBase64Raw(blob: Blob): Promise<string> {
   });
 }
 
-function base64ToBlob(base64: string, mimeType: string): Blob {
-  const binary = atob(base64);
-  const len = binary.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return new Blob([bytes], { type: mimeType });
+function base64ChunksToBlob(chunks: string[], mimeType: string): Blob {
+  const byteArrays: Uint8Array<ArrayBuffer>[] = chunks.map((chunk) => {
+    const binary = atob(chunk);
+    const len = binary.length;
+    const buffer = new ArrayBuffer(len);
+    const bytes = new Uint8Array(buffer);
+    for (let i = 0; i < len; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  });
+  return new Blob(byteArrays, { type: mimeType });
 }
 
 async function dataUrlToBlobSafe(dataUrl: string): Promise<Blob> {
@@ -258,6 +263,8 @@ export function subscribeChannelAndPosts(
   const emitIfReady = () => {
     if (!channelLoaded || !postsLoaded) return;
     if (channelErrored && postsErrored) return;
+    // Never overwrite a valid cached post list with an empty array when the posts listener errored
+    if (postsErrored && latestPosts.length === 0) return;
     const state: ChannelState = {
       channel: latestChannel,
       settings: latestSettings,
@@ -313,6 +320,7 @@ export function subscribeChannelAndPosts(
     (error) => {
       channelLoaded = true;
       channelErrored = true;
+      emitIfReady();
       if (onError) onError(error);
       try {
         handleFirestoreError(error, OperationType.GET, `${CHANNEL_COLLECTION}/${CHANNEL_DOC_ID}`);
@@ -370,6 +378,7 @@ export function subscribeChannelAndPosts(
     (error) => {
       postsLoaded = true;
       postsErrored = true;
+      emitIfReady();
       if (onError) onError(error);
       try {
         handleFirestoreError(error, OperationType.LIST, POSTS_COLLECTION);
@@ -416,8 +425,8 @@ export async function uploadMediaToCloud(
   if (opts.type === 'image') {
     opts.onProgress?.(20);
     const compressed = await compressImageForCloud(file, opts.mimeType, {
-      maxDimension: opts.folder === 'avatars' ? 420 : 1280,
-      maxChars: opts.folder === 'avatars' ? 180_000 : 720_000,
+      maxDimension: opts.folder === 'avatars' ? 256 : 1080,
+      maxChars: opts.folder === 'avatars' ? 55_000 : 220_000,
     });
     opts.onProgress?.(60);
 
@@ -478,14 +487,23 @@ export async function uploadMediaToCloud(
 
   try {
     await setDoc(doc(db, MEDIA_COLLECTION, mediaId), headerPayload);
-    for (let idx = 0; idx < chunks.length; idx++) {
-      const chunkId = `chunk_${idx}`;
-      await setDoc(doc(db, MEDIA_COLLECTION, mediaId, CHUNKS_SUBCOLLECTION, chunkId), {
-        index: idx,
-        data: chunks[idx],
-        createdBy: opts.uid,
-      });
-      opts.onProgress?.(Math.min(95, Math.round(((idx + 1) / chunks.length) * 85) + 10));
+    const CONCURRENCY = 3;
+    let completed = 0;
+    for (let start = 0; start < chunks.length; start += CONCURRENCY) {
+      const batch = chunks.slice(start, start + CONCURRENCY);
+      await Promise.all(
+        batch.map((data, offset) => {
+          const idx = start + offset;
+          const chunkId = `chunk_${idx}`;
+          return setDoc(doc(db, MEDIA_COLLECTION, mediaId, CHUNKS_SUBCOLLECTION, chunkId), {
+            index: idx,
+            data,
+            createdBy: opts.uid,
+          });
+        }),
+      );
+      completed += batch.length;
+      opts.onProgress?.(Math.min(95, Math.round((completed / chunks.length) * 85) + 10));
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `${MEDIA_COLLECTION}/${mediaId}`);
@@ -502,9 +520,17 @@ export async function uploadMediaToCloud(
   };
 }
 
+const inFlightMedia = new Map<string, Promise<Blob | null>>();
+let mediaQuotaBlockedUntil = 0;
+
+export function resetMediaQuotaBackoff(): void {
+  mediaQuotaBlockedUntil = 0;
+}
+
 /**
  * Fetches a cloud media item from local IndexedDB cache first, then Firestore /media/{mediaId}
- * if missing locally, caching it so repeat views consume zero Firestore reads.
+ * if missing locally. Deduplicates concurrent in-flight requests and pauses briefly on 429 quota
+ * exhaustion so repeat views consume zero unnecessary Firestore reads.
  */
 export async function fetchCloudMediaAsBlob(
   mediaId: string,
@@ -513,47 +539,67 @@ export async function fetchCloudMediaAsBlob(
   const cached = await getMediaBlob(mediaId);
   if (cached) return cached;
 
-  try {
-    const snap = await getDoc(doc(db, MEDIA_COLLECTION, mediaId));
-    if (!snap.exists()) return null;
-    const data = snap.data() as Partial<FirestoreMediaDoc>;
-
-    if (data.data && data.data.startsWith('data:')) {
-      const blob = await dataUrlToBlobSafe(data.data);
-      await saveMediaBlob(mediaId, blob, {
-        mimeType: data.mimeType || blob.type || 'image/jpeg',
-        name: data.name || mediaId,
-      });
-      return blob;
-    }
-
-    const totalChunks = Math.max(0, Math.floor(data.chunkCount ?? expectedChunkCount ?? 0));
-    if (totalChunks > 0) {
-      const chunkSnaps = await Promise.all(
-        Array.from({ length: totalChunks }, (_, i) =>
-          getDoc(doc(db, MEDIA_COLLECTION, mediaId, CHUNKS_SUBCOLLECTION, `chunk_${i}`)),
-        ),
-      );
-      const parts: string[] = [];
-      for (const chunkSnap of chunkSnaps) {
-        if (!chunkSnap.exists()) return null;
-        const cData = chunkSnap.data() as { data?: string };
-        if (typeof cData.data !== 'string') return null;
-        parts.push(cData.data);
-      }
-      const combinedBlob = base64ToBlob(parts.join(''), data.mimeType || 'video/mp4');
-      await saveMediaBlob(mediaId, combinedBlob, {
-        mimeType: data.mimeType || 'video/mp4',
-        name: data.name || mediaId,
-      });
-      return combinedBlob;
-    }
-
-    return null;
-  } catch (error) {
-    console.error('Failed to fetch cloud media:', mediaId, error);
+  if (Date.now() < mediaQuotaBlockedUntil) {
     return null;
   }
+
+  const existingPromise = inFlightMedia.get(mediaId);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const task = (async (): Promise<Blob | null> => {
+    try {
+      const snap = await getDoc(doc(db, MEDIA_COLLECTION, mediaId));
+      if (!snap.exists()) return null;
+      const data = snap.data() as Partial<FirestoreMediaDoc>;
+
+      if (data.data && data.data.startsWith('data:')) {
+        const blob = await dataUrlToBlobSafe(data.data);
+        await saveMediaBlob(mediaId, blob, {
+          mimeType: data.mimeType || blob.type || 'image/jpeg',
+          name: data.name || mediaId,
+        });
+        return blob;
+      }
+
+      const totalChunks = Math.max(0, Math.floor(data.chunkCount ?? expectedChunkCount ?? 0));
+      if (totalChunks > 0) {
+        const chunkSnaps = await Promise.all(
+          Array.from({ length: totalChunks }, (_, i) =>
+            getDoc(doc(db, MEDIA_COLLECTION, mediaId, CHUNKS_SUBCOLLECTION, `chunk_${i}`)),
+          ),
+        );
+        const parts: string[] = [];
+        for (const chunkSnap of chunkSnaps) {
+          if (!chunkSnap.exists()) return null;
+          const cData = chunkSnap.data() as { data?: string };
+          if (typeof cData.data !== 'string') return null;
+          parts.push(cData.data);
+        }
+        const combinedBlob = base64ChunksToBlob(parts, data.mimeType || 'video/mp4');
+        await saveMediaBlob(mediaId, combinedBlob, {
+          mimeType: data.mimeType || 'video/mp4',
+          name: data.name || mediaId,
+        });
+        return combinedBlob;
+      }
+
+      return null;
+    } catch (error) {
+      if (isQuotaExceededError(error)) {
+        // Back off for 60s so we don't spam a quota-exhausted database
+        mediaQuotaBlockedUntil = Date.now() + 60_000;
+      }
+      console.error('Failed to fetch cloud media:', mediaId, error);
+      return null;
+    } finally {
+      inFlightMedia.delete(mediaId);
+    }
+  })();
+
+  inFlightMedia.set(mediaId, task);
+  return task;
 }
 
 export async function deleteCloudMedia(mediaId?: string, chunkCount = 0): Promise<void> {
@@ -608,11 +654,20 @@ export async function savePostCloud(
     const batch = writeBatch(db);
     const postRef = doc(db, POSTS_COLLECTION, cleanId);
 
-    if (isNew || !cachedPostCreatedAt.has(cleanId)) {
+    if (isNew) {
       batch.set(postRef, buildPostPayload({ ...post, id: cleanId }, uid, serverTimestamp()));
     } else {
+      // Omit createdAt on updates so Firestore preserves the immutable server timestamp
+      // and incoming().createdAt == existing().createdAt always passes security rules.
       batch.update(postRef, {
-        ...buildPostPayload({ ...post, id: cleanId }, uid, cachedPostCreatedAt.get(cleanId)!),
+        text: (post.text ?? '').slice(0, 10_000),
+        media: sanitizeMediaForFirestore(post.media),
+        timestamp: (post.timestamp || new Date().toISOString()).slice(0, 64),
+        views: Math.min(1_000_000_000, Math.max(0, Math.floor(Number(post.views || 0)))),
+        reactions: sanitizeReactions(post.reactions),
+        pinned: Boolean(post.pinned),
+        updatedAt: serverTimestamp(),
+        updatedBy: uid,
       });
     }
 
@@ -838,9 +893,10 @@ export async function syncFullStateToCloud(
 
     for (const post of nextPosts) {
       const cleanId = post.id.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
+      const existingCreatedAt = cachedPostCreatedAt.get(cleanId);
       batch.set(
         doc(db, POSTS_COLLECTION, cleanId),
-        buildPostPayload({ ...post, id: cleanId }, uid, serverTimestamp()),
+        buildPostPayload({ ...post, id: cleanId }, uid, existingCreatedAt ?? serverTimestamp()),
       );
     }
 

@@ -6,7 +6,16 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import { doc, getDoc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  getDoc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  type Firestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const ADMIN_EMAIL = 'keshandteo@gmail.com';
@@ -15,8 +24,36 @@ export const FIREBASE_DATABASE_ID = firebaseConfig.firestoreDatabaseId;
 export const FIREBASE_STORAGE_BUCKET = firebaseConfig.storageBucket;
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+function createFirestoreInstance(): Firestore {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager(),
+        }),
+      },
+      firebaseConfig.firestoreDatabaseId,
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+}
+
+export const db = createFirestoreInstance();
 export const auth = getAuth(app);
+
+export function isQuotaExceededError(error: unknown): boolean {
+  const raw = error instanceof Error ? error.message : String(error);
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('quota exceeded') ||
+    lower.includes('quota limit exceeded') ||
+    lower.includes('resource-exhausted') ||
+    lower.includes('resource_exhausted')
+  );
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -75,10 +112,10 @@ export function formatFriendlyFirebaseError(
   context: 'admin' | 'visitor' = 'admin',
 ): string {
   const raw = error instanceof Error ? error.message : String(error);
-  if (raw.includes('Quota exceeded')) {
+  if (isQuotaExceededError(raw)) {
     return context === 'visitor'
-      ? 'Too many updates right now. Please try again later.'
-      : 'Daily database quota exceeded. It resets at midnight Pacific time.';
+      ? 'This channel has temporarily reached its daily free traffic limit. It resets automatically at midnight Pacific time.'
+      : 'Daily free database read limit reached. It resets automatically at midnight Pacific time.';
   }
   if (raw.includes('auth/popup-closed-by-user')) {
     return 'Sign-in window was closed before finishing.';

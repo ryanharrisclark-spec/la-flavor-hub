@@ -178,14 +178,34 @@ export function detectMediaFileInfo(
   return null;
 }
 
+function encodeCanvasBestFormat(
+  canvas: HTMLCanvasElement,
+  quality: number,
+  preferAlpha: boolean,
+): { dataUrl: string; mimeType: string } {
+  // Prefer WebP (~30-45% smaller at identical visual sharpness on phones & desktop)
+  try {
+    const webp = canvas.toDataURL('image/webp', quality);
+    if (webp.startsWith('data:image/webp')) {
+      return { dataUrl: webp, mimeType: 'image/webp' };
+    }
+  } catch {
+    // Browser lacks WebP canvas encoder; fall through to PNG/JPEG
+  }
+  if (preferAlpha) {
+    return { dataUrl: canvas.toDataURL('image/png'), mimeType: 'image/png' };
+  }
+  return { dataUrl: canvas.toDataURL('image/jpeg', quality), mimeType: 'image/jpeg' };
+}
+
 /**
  * Generates a crisp, compact square-friendly data URL for channel avatars so
- * profile pictures always display instantly and persist even if IndexedDB is limited.
+ * profile pictures always display instantly and consume minimal bandwidth.
  */
 export function createAvatarDataUrl(file: File, mimeType: string): Promise<string | null> {
   return new Promise((resolve) => {
-    // Preserve animated GIFs directly if small enough
-    if (mimeType === 'image/gif' && file.size <= 1_500_000) {
+    // Preserve small animated GIFs directly
+    if (mimeType === 'image/gif' && file.size <= 300_000) {
       const reader = new FileReader();
       reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
       reader.onerror = () => resolve(null);
@@ -197,7 +217,7 @@ export function createAvatarDataUrl(file: File, mimeType: string): Promise<strin
     const img = new Image();
     img.onload = () => {
       try {
-        const maxSize = 512;
+        const maxSize = 256;
         const scale = Math.min(1, maxSize / Math.max(img.width || 1, img.height || 1));
         const width = Math.max(1, Math.round((img.width || maxSize) * scale));
         const height = Math.max(1, Math.round((img.height || maxSize) * scale));
@@ -212,9 +232,8 @@ export function createAvatarDataUrl(file: File, mimeType: string): Promise<strin
         }
         ctx.drawImage(img, 0, 0, width, height);
         URL.revokeObjectURL(objUrl);
-        const outMime = mimeType === 'image/png' ? 'image/png' : 'image/jpeg';
-        const dataUrl = canvas.toDataURL(outMime, 0.88);
-        resolve(dataUrl.startsWith('data:image/') ? dataUrl : null);
+        const encoded = encodeCanvasBestFormat(canvas, 0.84, mimeType === 'image/png');
+        resolve(encoded.dataUrl.startsWith('data:image/') ? encoded.dataUrl : null);
       } catch {
         URL.revokeObjectURL(objUrl);
         resolve(null);
@@ -229,8 +248,8 @@ export function createAvatarDataUrl(file: File, mimeType: string): Promise<strin
 }
 
 /**
- * Resizes and compresses any image so its base64 data URL fits comfortably
- * inside a single free Firestore document (<= maxChars, default 720 KB).
+ * Resizes and compresses any image into crisp WebP (with JPEG fallback) so it loads
+ * almost instantaneously on slow mobile networks while keeping free database reads low.
  * Preserves small animated GIFs directly when they already fit.
  */
 export function compressImageForCloud(
@@ -238,8 +257,8 @@ export function compressImageForCloud(
   mimeType: string,
   opts?: { maxDimension?: number; maxChars?: number },
 ): Promise<{ dataUrl: string; mimeType: string }> {
-  const maxDimension = opts?.maxDimension ?? 1280;
-  const maxChars = opts?.maxChars ?? 720_000;
+  const maxDimension = opts?.maxDimension ?? 1080;
+  const maxChars = opts?.maxChars ?? 220_000;
 
   return new Promise((resolve, reject) => {
     const readAsDataUrl = (blob: Blob) =>
@@ -263,11 +282,12 @@ export function compressImageForCloud(
     img.onload = () => {
       try {
         const attempts = [
-          { dim: maxDimension, q: 0.82 },
-          { dim: Math.min(maxDimension, 1080), q: 0.74 },
-          { dim: Math.min(maxDimension, 900), q: 0.66 },
-          { dim: Math.min(maxDimension, 720), q: 0.56 },
-          { dim: Math.min(maxDimension, 540), q: 0.48 },
+          { dim: maxDimension, q: 0.8 },
+          { dim: Math.min(maxDimension, 960), q: 0.74 },
+          { dim: Math.min(maxDimension, 840), q: 0.68 },
+          { dim: Math.min(maxDimension, 720), q: 0.6 },
+          { dim: Math.min(maxDimension, 600), q: 0.52 },
+          { dim: Math.min(maxDimension, 480), q: 0.46 },
         ];
 
         for (const attempt of attempts) {
@@ -283,15 +303,15 @@ export function compressImageForCloud(
             reject(new Error('Could not process image on this device.'));
             return;
           }
-          // Fill white behind transparent images converted to JPEG
+          // Fill white behind transparent images when converting to non-alpha formats
           ctx.fillStyle = '#FFFFFF';
           ctx.fillRect(0, 0, width, height);
           ctx.drawImage(img, 0, 0, width, height);
 
-          const dataUrl = canvas.toDataURL('image/jpeg', attempt.q);
-          if (dataUrl.length <= maxChars) {
+          const encoded = encodeCanvasBestFormat(canvas, attempt.q, false);
+          if (encoded.dataUrl.length <= maxChars) {
             URL.revokeObjectURL(objUrl);
-            resolve({ dataUrl, mimeType: 'image/jpeg' });
+            resolve(encoded);
             return;
           }
         }
@@ -310,10 +330,10 @@ export function compressImageForCloud(
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const finalUrl = canvas.toDataURL('image/jpeg', 0.42);
+        const encoded = encodeCanvasBestFormat(canvas, 0.42, false);
         URL.revokeObjectURL(objUrl);
-        if (finalUrl.length <= 830_000) {
-          resolve({ dataUrl: finalUrl, mimeType: 'image/jpeg' });
+        if (encoded.dataUrl.length <= 600_000) {
+          resolve(encoded);
         } else {
           reject(new Error('Image is still too large after compression.'));
         }

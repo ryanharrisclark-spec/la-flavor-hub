@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type {
   ChannelState,
+  MediaItem,
   Post,
   ReactionEmoji,
   VisitorReactionsMap,
@@ -28,6 +29,7 @@ import {
 import {
   applyVisitorReactionCloud,
   fetchCloudMediaAsBlob,
+  resetMediaQuotaBackoff,
   subscribeChannelAndPosts,
 } from './lib/cloudStore';
 import { auth, checkIsAdminUser, formatFriendlyFirebaseError } from './lib/firebase';
@@ -104,40 +106,73 @@ export default function App() {
 
   const cloudSettledRef = useRef(false);
 
-  // Resolve cloud Firestore mediaIds & local IndexedDB blobKeys in parallel for fast rendering
-  const refreshBlobUrls = useCallback(async (state: ChannelState) => {
-    const neededLocalKeys = new Set<string>();
-    const neededCloudItems = new Map<string, number | undefined>();
+  // Fetch a single media item on demand (used by IntersectionObserver lazy loader and lightbox)
+  const requestMediaItem = useCallback(async (item: MediaItem) => {
+    const cache = objectUrlsRef.current;
+    const key = item.mediaId || item.blobKey;
+    if (!key || cache.has(key)) return;
+
+    const blob = item.mediaId
+      ? await fetchCloudMediaAsBlob(item.mediaId, item.chunkCount)
+      : item.blobKey
+      ? await getMediaBlob(item.blobKey)
+      : null;
+
+    if (blob && !cache.has(key)) {
+      cache.set(key, URL.createObjectURL(blob));
+      setResolvedUrls(Object.fromEntries(cache.entries()));
+    }
+  }, []);
+
+  // Resolve channel avatar + newest visible posts immediately so above-the-fold renders fast
+  // while older off-screen posts lazy-load automatically via IntersectionObserver.
+  const refreshBlobUrls = useCallback(async (state: ChannelState, loadAll = false) => {
+    const referencedKeys = new Set<string>();
+    const priorityCloud = new Map<string, number | undefined>();
+    const priorityLocal = new Set<string>();
 
     if (state.channel.avatarMediaId) {
-      neededCloudItems.set(state.channel.avatarMediaId, 0);
+      referencedKeys.add(state.channel.avatarMediaId);
+      priorityCloud.set(state.channel.avatarMediaId, 0);
     } else if (state.channel.avatarBlobKey) {
-      neededLocalKeys.add(state.channel.avatarBlobKey);
+      referencedKeys.add(state.channel.avatarBlobKey);
+      priorityLocal.add(state.channel.avatarBlobKey);
     }
 
-    for (const post of state.posts) {
+    const sortedByNewest = [...state.posts].sort(
+      (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime(),
+    );
+    const immediateLimit = loadAll ? sortedByNewest.length : 4;
+
+    sortedByNewest.forEach((post, idx) => {
       for (const m of post.media) {
         if (m.mediaId) {
-          neededCloudItems.set(m.mediaId, m.chunkCount);
+          referencedKeys.add(m.mediaId);
+          if (idx < immediateLimit) {
+            priorityCloud.set(m.mediaId, m.chunkCount);
+          }
         } else if (m.blobKey) {
-          neededLocalKeys.add(m.blobKey);
+          referencedKeys.add(m.blobKey);
+          if (idx < immediateLimit) {
+            priorityLocal.add(m.blobKey);
+          }
         }
       }
-    }
+    });
 
     const cache = objectUrlsRef.current;
     let changed = false;
 
     for (const [key, url] of cache.entries()) {
-      if (!neededLocalKeys.has(key) && !neededCloudItems.has(key)) {
+      if (!referencedKeys.has(key)) {
         URL.revokeObjectURL(url);
         cache.delete(key);
         changed = true;
       }
     }
 
-    const missingLocal = Array.from(neededLocalKeys).filter((key) => !cache.has(key));
-    const missingCloud = Array.from(neededCloudItems.entries()).filter(
+    const missingLocal = Array.from(priorityLocal).filter((key) => !cache.has(key));
+    const missingCloud = Array.from(priorityCloud.entries()).filter(
       ([mediaId]) => !cache.has(mediaId),
     );
 
@@ -198,10 +233,23 @@ export default function App() {
       })();
     }
 
+    let timeoutId: number | undefined;
+    if (!channelState) {
+      // Safety net: never leave first-time visitors stuck on an endless loading screen
+      timeoutId = window.setTimeout(() => {
+        if (!mounted || cloudSettledRef.current) return;
+        setCloudError((curr) =>
+          curr ??
+          'The channel is taking longer than expected to respond. Please check your connection and try again.',
+        );
+      }, 6500);
+    }
+
     const unsubscribeCloud = subscribeChannelAndPosts(
       (snap) => {
         if (!mounted) return;
         cloudSettledRef.current = true;
+        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
         setHasCloudChannelDoc(snap.hasChannelDoc);
         setCloudSynced(true);
         setCloudError(null);
@@ -210,6 +258,7 @@ export default function App() {
       },
       (err) => {
         if (!mounted) return;
+        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
         console.error('Real-time sync error:', err);
         setCloudError(formatFriendlyFirebaseError(err, 'visitor'));
       },
@@ -217,6 +266,7 @@ export default function App() {
 
     return () => {
       mounted = false;
+      if (timeoutId !== undefined) window.clearTimeout(timeoutId);
       unsubscribeCloud();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -577,7 +627,11 @@ export default function App() {
             </p>
             <button
               type="button"
-              onClick={() => setSyncAttempt((n) => n + 1)}
+              onClick={() => {
+                resetMediaQuotaBackoff();
+                setCloudError(null);
+                setSyncAttempt((n) => n + 1);
+              }}
               className="mt-2 h-11 px-6 rounded-xl bg-[var(--tg-accent)] hover:bg-[var(--tg-accent-hover)] text-white text-sm font-semibold transition-colors cursor-pointer active:scale-[0.98]"
             >
               Try Again
@@ -1008,6 +1062,23 @@ export default function App() {
               </div>
             </button>
           )}
+          {/* Subtle cached-mode banner if live sync paused while returning visitor keeps browsing */}
+          {cloudError && !cloudSynced && (
+            <div className="px-3 sm:px-5 py-1.5 border-t border-[var(--tg-border)] bg-[var(--tg-surface-subtle)] flex items-center justify-between gap-2 text-xs text-[var(--tg-text-secondary)]">
+              <span className="truncate">{cloudError}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  resetMediaQuotaBackoff();
+                  setCloudError(null);
+                  setSyncAttempt((n) => n + 1);
+                }}
+                className="text-[var(--tg-accent)] font-semibold hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          )}
         </header>
 
         {/* Scrollable Chronological Feed */}
@@ -1088,9 +1159,12 @@ export default function App() {
                         visitorSelected={visitorReactions[post.id] ?? []}
                         isHighlighted={highlightedPostId === post.id}
                         onSelectReaction={(id, emoji) => void handleSelectReaction(id, emoji)}
-                        onOpenMedia={(targetPost, mediaIdx) =>
-                          setLightboxState({ post: targetPost, index: mediaIdx })
-                        }
+                        onOpenMedia={(targetPost, mediaIdx) => {
+                          const targetItem = targetPost.media[mediaIdx];
+                          if (targetItem) void requestMediaItem(targetItem);
+                          setLightboxState({ post: targetPost, index: mediaIdx });
+                        }}
+                        onRequestMedia={requestMediaItem}
                         onSharePost={(targetPost) => setSharingPost(targetPost)}
                       />
                     </div>
@@ -1179,9 +1253,11 @@ export default function App() {
           index={lightboxState.index}
           resolvedUrls={resolvedUrls}
           onClose={() => setLightboxState(null)}
-          onChangeIndex={(nextIndex) =>
-            setLightboxState((curr) => (curr ? { ...curr, index: nextIndex } : null))
-          }
+          onChangeIndex={(nextIndex) => {
+            const nextItem = lightboxState.post.media[nextIndex];
+            if (nextItem) void requestMediaItem(nextItem);
+            setLightboxState((curr) => (curr ? { ...curr, index: nextIndex } : null));
+          }}
         />
       )}
 

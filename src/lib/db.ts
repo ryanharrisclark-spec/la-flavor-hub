@@ -51,7 +51,7 @@ function openDB(): Promise<IDBDatabase> {
         dbPromise = null;
         reject(new Error('Storage timed out.'));
       }
-    }, 3500);
+    }, 1500);
 
     try {
       const request = indexedDB.open(DB_NAME, DB_VERSION);

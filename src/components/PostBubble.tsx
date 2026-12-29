@@ -1,5 +1,5 @@
 import { Eye, Pin, Share2 } from 'lucide-react';
-import type { Post, ReactionEmoji } from '../types/channel';
+import type { MediaItem, Post, ReactionEmoji } from '../types/channel';
 import { formatCount, formatTime12h, sanitizeHref } from '../lib/formatters';
 import { MediaGrid } from './MediaGrid';
 import { ReactionBar } from './ReactionBar';
@@ -13,6 +13,7 @@ interface PostBubbleProps {
   isHighlighted: boolean;
   onSelectReaction: (postId: string, emoji: ReactionEmoji) => void;
   onOpenMedia: (post: Post, index: number) => void;
+  onRequestMedia?: (item: MediaItem) => void;
   onSharePost: (post: Post) => void;
 }
 
@@ -56,6 +57,7 @@ export function PostBubble({
   isHighlighted,
   onSelectReaction,
   onOpenMedia,
+  onRequestMedia,
   onSharePost,
 }: PostBubbleProps) {
   const hasMedia = post.media && post.media.length > 0;
@@ -78,6 +80,7 @@ export function PostBubble({
           items={post.media}
           resolvedUrls={resolvedUrls}
           onOpenViewer={(idx) => onOpenMedia(post, idx)}
+          onRequestMedia={onRequestMedia}
         />
       )}
 

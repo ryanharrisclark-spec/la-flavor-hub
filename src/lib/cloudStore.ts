@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
@@ -880,6 +881,16 @@ export async function syncFullStateToCloud(
 
   onProgress?.('Saving channel and posts to cloud…');
   try {
+    // Check which post IDs already exist in a single bounded query so we NEVER
+    // overwrite an existing post's immutable createdAt (which triggers Permission denied).
+    const existingPostIds = new Set<string>();
+    const existingSnap = await getDocs(
+      query(collection(db, POSTS_COLLECTION), limit(MAX_POSTS_QUERY)),
+    );
+    for (const d of existingSnap.docs) {
+      existingPostIds.add(d.id);
+    }
+
     const batch = writeBatch(db);
     batch.set(
       doc(db, CHANNEL_COLLECTION, CHANNEL_DOC_ID),
@@ -899,11 +910,24 @@ export async function syncFullStateToCloud(
 
     for (const post of nextPosts) {
       const cleanId = post.id.replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
-      const existingCreatedAt = cachedPostCreatedAt.get(cleanId);
-      batch.set(
-        doc(db, POSTS_COLLECTION, cleanId),
-        buildPostPayload({ ...post, id: cleanId }, uid, existingCreatedAt ?? serverTimestamp()),
-      );
+      const postRef = doc(db, POSTS_COLLECTION, cleanId);
+      if (existingPostIds.has(cleanId)) {
+        batch.update(postRef, {
+          text: (post.text ?? '').slice(0, 10_000),
+          media: sanitizeMediaForFirestore(post.media),
+          timestamp: (post.timestamp || new Date().toISOString()).slice(0, 64),
+          views: Math.min(1_000_000_000, Math.max(0, Math.floor(Number(post.views || 0)))),
+          reactions: sanitizeReactions(post.reactions),
+          pinned: Boolean(post.pinned),
+          updatedAt: serverTimestamp(),
+          updatedBy: uid,
+        });
+      } else {
+        batch.set(
+          postRef,
+          buildPostPayload({ ...post, id: cleanId }, uid, serverTimestamp()),
+        );
+      }
     }
 
     await batch.commit();

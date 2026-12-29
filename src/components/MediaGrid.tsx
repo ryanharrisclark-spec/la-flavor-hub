@@ -63,7 +63,7 @@ function MediaTile({
           observer.disconnect();
         }
       },
-      { rootMargin: '450px 0px' },
+      { rootMargin: '200px 0px' },
     );
     observer.observe(node);
     return () => observer.disconnect();
@@ -109,7 +109,7 @@ function MediaTile({
           src={src}
           controls
           playsInline
-          preload="metadata"
+          preload="none"
           className="w-full h-full object-cover"
           onError={() => setFailed(true)}
         />

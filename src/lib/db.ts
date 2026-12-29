@@ -18,11 +18,20 @@ const STATE_BACKUP_LS_KEY = 'lfh_channel_state_v2';
 const LEGACY_STATE_BACKUP_LS_KEY = 'lfh_channel_state_v1';
 const VISITOR_REACTIONS_KEY = 'lfh_visitor_reactions_v1';
 
+export const CLOUD_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+
 interface CachedCloudEnvelope {
   version: 2;
   source: 'cloud';
   syncedAt: number;
+  hasMoreOlder?: boolean;
   state: ChannelState;
+}
+
+export interface VerifiedCloudCacheMeta {
+  state: ChannelState;
+  syncedAt: number;
+  hasMoreOlder: boolean;
 }
 
 interface StoredMediaRecord {
@@ -167,13 +176,17 @@ function normalizeState(raw: ChannelState): ChannelState {
   };
 }
 
-function saveStateToLocalStorage(state: ChannelState): void {
+function saveStateToLocalStorage(
+  state: ChannelState,
+  opts?: { hasMoreOlder?: boolean; syncedAt?: number },
+): void {
   try {
     localStorage.removeItem(LEGACY_STATE_BACKUP_LS_KEY);
     const envelope: CachedCloudEnvelope = {
       version: 2,
       source: 'cloud',
-      syncedAt: Date.now(),
+      syncedAt: opts?.syncedAt ?? Date.now(),
+      hasMoreOlder: opts?.hasMoreOlder,
       state,
     };
     localStorage.setItem(STATE_BACKUP_LS_KEY, JSON.stringify(envelope));
@@ -182,12 +195,15 @@ function saveStateToLocalStorage(state: ChannelState): void {
   }
 }
 
+export function isCloudCacheFresh(syncedAt: number, ttlMs = CLOUD_CACHE_TTL_MS): boolean {
+  return Number.isFinite(syncedAt) && syncedAt > 0 && Date.now() - syncedAt < ttlMs;
+}
+
 /**
- * Synchronously reads the last verified cloud snapshot so returning visitors see
- * up-to-date content instantly with zero spinner, while brand-new devices return null
- * (never flashing old sample seed data).
+ * Synchronously reads the last verified cloud snapshot along with its cache timestamp
+ * and pagination flag so returning visitors render instantly with zero Firestore reads.
  */
-export function loadVerifiedCloudCacheSync(): ChannelState | null {
+export function loadVerifiedCloudCacheMetaSync(): VerifiedCloudCacheMeta | null {
   try {
     // Purge legacy v1 cache that could hold pre-cloud sample seed posts
     if (localStorage.getItem(LEGACY_STATE_BACKUP_LS_KEY) !== null) {
@@ -205,12 +221,25 @@ export function loadVerifiedCloudCacheSync(): ChannelState | null {
     ) {
       const normalized = normalizeState(parsed.state);
       memoryState = normalized;
-      return normalized;
+      return {
+        state: normalized,
+        syncedAt: typeof parsed.syncedAt === 'number' ? parsed.syncedAt : 0,
+        hasMoreOlder: Boolean(parsed.hasMoreOlder),
+      };
     }
     return null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Synchronously reads the last verified cloud snapshot so returning visitors see
+ * up-to-date content instantly with zero spinner, while brand-new devices return null
+ * (never flashing old sample seed data).
+ */
+export function loadVerifiedCloudCacheSync(): ChannelState | null {
+  return loadVerifiedCloudCacheMetaSync()?.state ?? null;
 }
 
 export async function clearCachedChannelState(): Promise<void> {
@@ -274,17 +303,24 @@ export async function loadChannelState(): Promise<ChannelState | null> {
   }
 }
 
-export async function saveChannelState(state: ChannelState): Promise<void> {
+export async function saveChannelState(
+  state: ChannelState,
+  opts?: { hasMoreOlder?: boolean; syncedAt?: number },
+): Promise<void> {
   const normalized = normalizeState(state);
   memoryState = normalized;
-  saveStateToLocalStorage(normalized);
+  const existingMeta = loadVerifiedCloudCacheMetaSync();
+  const syncedAt = opts?.syncedAt ?? Date.now();
+  const hasMoreOlder = opts?.hasMoreOlder ?? existingMeta?.hasMoreOlder ?? false;
+  saveStateToLocalStorage(normalized, { hasMoreOlder, syncedAt });
 
   try {
     const db = await openDB();
     const envelope: CachedCloudEnvelope = {
       version: 2,
       source: 'cloud',
-      syncedAt: Date.now(),
+      syncedAt,
+      hasMoreOlder,
       state: normalized,
     };
     await new Promise<void>((resolve, reject) => {

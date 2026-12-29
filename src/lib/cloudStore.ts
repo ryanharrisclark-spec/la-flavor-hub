@@ -11,9 +11,12 @@ import {
   runTransaction,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   writeBatch,
+  type DocumentData,
   type FieldValue,
+  type QueryDocumentSnapshot,
   type Timestamp,
 } from 'firebase/firestore';
 import {
@@ -42,6 +45,7 @@ const POSTS_COLLECTION = 'posts';
 const MEDIA_COLLECTION = 'media';
 const CHUNKS_SUBCOLLECTION = 'chunks';
 const MAX_POSTS_QUERY = 200;
+export const POSTS_PAGE_SIZE = 12;
 
 export const FREE_MAX_VIDEO_BYTES = 5 * 1024 * 1024; // 5 MB direct free cloud video limit
 const VIDEO_CHUNK_CHARS = 600_000; // ~450 KB binary per Firestore chunk doc (safe under 1 MiB)
@@ -97,6 +101,13 @@ export interface CloudSyncSnapshot {
   state: ChannelState;
   hasChannelDoc: boolean;
   hasPosts: boolean;
+  hasMoreOlder?: boolean;
+  syncedAt?: number;
+}
+
+export interface OlderPostsPage {
+  posts: Post[];
+  hasMoreOlder: boolean;
 }
 
 function sanitizeSafeUrlOrPath(raw: string, fallback = ''): string {
@@ -239,6 +250,141 @@ function base64ChunksToBlob(chunks: string[], mimeType: string): Blob {
 async function dataUrlToBlobSafe(dataUrl: string): Promise<Blob> {
   const res = await fetch(dataUrl);
   return res.blob();
+}
+
+function mapChannelDocData(data: Partial<FirestoreChannelData>) {
+  const seed = createSeedState();
+  return {
+    channel: {
+      name: typeof data.name === 'string' && data.name.trim() ? data.name : seed.channel.name,
+      avatarSrc:
+        typeof data.avatarSrc === 'string' ? data.avatarSrc : seed.channel.avatarSrc,
+      avatarMediaId:
+        typeof data.avatarMediaId === 'string' ? data.avatarMediaId : undefined,
+      avatarStoragePath:
+        typeof data.avatarStoragePath === 'string' ? data.avatarStoragePath : undefined,
+      description:
+        typeof data.description === 'string' ? data.description : seed.channel.description,
+      subscribers:
+        typeof data.subscribers === 'number' && Number.isFinite(data.subscribers)
+          ? Math.max(0, Math.floor(data.subscribers))
+          : seed.channel.subscribers,
+      telegramUrl:
+        typeof data.telegramUrl === 'string' && data.telegramUrl.trim()
+          ? data.telegramUrl
+          : seed.channel.telegramUrl,
+      verified: typeof data.verified === 'boolean' ? data.verified : true,
+    } satisfies ChannelInfo,
+    settings: {
+      reactionsEnabled:
+        typeof data.reactionsEnabled === 'boolean' ? data.reactionsEnabled : true,
+    } satisfies ChannelSettings,
+  };
+}
+
+function mapPostSnapshotDoc(d: QueryDocumentSnapshot<DocumentData>): Post {
+  const data = d.data() as Partial<FirestorePostData>;
+  if (data.createdAt && typeof (data.createdAt as Timestamp).toMillis === 'function') {
+    cachedPostCreatedAt.set(d.id, data.createdAt as Timestamp);
+  }
+  return {
+    id: d.id,
+    text: typeof data.text === 'string' ? data.text : '',
+    media: Array.isArray(data.media)
+      ? data.media.map((m) => ({
+          id: String(m.id),
+          type: m.type === 'video' ? 'video' : 'image',
+          src: typeof m.src === 'string' ? m.src : '',
+          mediaId: typeof m.mediaId === 'string' ? m.mediaId : undefined,
+          chunkCount: typeof m.chunkCount === 'number' ? m.chunkCount : undefined,
+          storagePath: typeof m.storagePath === 'string' ? m.storagePath : undefined,
+          mimeType: typeof m.mimeType === 'string' ? m.mimeType : 'image/jpeg',
+          name: typeof m.name === 'string' ? m.name : 'media',
+          size: typeof m.size === 'number' ? m.size : undefined,
+        }))
+      : [],
+    timestamp: typeof data.timestamp === 'string' ? data.timestamp : new Date().toISOString(),
+    views:
+      typeof data.views === 'number' && Number.isFinite(data.views)
+        ? Math.max(0, Math.floor(data.views))
+        : 0,
+    reactions: sanitizeReactions(data.reactions),
+    pinned: Boolean(data.pinned),
+  };
+}
+
+/**
+ * Quota-friendly one-time fetch for channel metadata + the most recent page of posts.
+ * Returns posts in chronological order (oldest at top, newest at bottom) so the
+ * Telegram-style layout stays identical while reading at most POSTS_PAGE_SIZE + 1 docs.
+ */
+export async function fetchLatestChannelPage(
+  pageSize = POSTS_PAGE_SIZE,
+): Promise<CloudSyncSnapshot> {
+  const safeLimit = Math.min(MAX_POSTS_QUERY, Math.max(1, pageSize + 1));
+  const seed = createSeedState();
+  const channelRef = doc(db, CHANNEL_COLLECTION, CHANNEL_DOC_ID);
+  const postsQuery = query(
+    collection(db, POSTS_COLLECTION),
+    orderBy('timestamp', 'desc'),
+    limit(safeLimit),
+  );
+
+  const [channelSnap, postsSnap] = await Promise.all([
+    getDoc(channelRef),
+    getDocs(postsQuery),
+  ]);
+
+  let hasChannelDoc = false;
+  let channel: ChannelInfo = seed.channel;
+  let settings: ChannelSettings = seed.settings;
+
+  if (channelSnap.exists()) {
+    hasChannelDoc = true;
+    const mapped = mapChannelDocData(channelSnap.data() as Partial<FirestoreChannelData>);
+    channel = mapped.channel;
+    settings = mapped.settings;
+  }
+
+  const hasMoreOlder = postsSnap.docs.length > pageSize;
+  const pageDocs = postsSnap.docs.slice(0, pageSize);
+  const posts = pageDocs.map(mapPostSnapshotDoc).reverse(); // oldest -> newest
+  const syncedAt = Date.now();
+  const state: ChannelState = { channel, settings, posts };
+
+  if (hasChannelDoc || posts.length > 0) {
+    await saveChannelState(state, { hasMoreOlder, syncedAt });
+  }
+
+  return {
+    state,
+    hasChannelDoc,
+    hasPosts: posts.length > 0,
+    hasMoreOlder,
+    syncedAt,
+  };
+}
+
+/**
+ * Fetches the next page of older posts strictly before oldestTimestamp using a
+ * bounded one-time query. Returns posts ordered oldest -> newest for prepending.
+ */
+export async function fetchOlderPostsPage(
+  oldestTimestamp: string,
+  pageSize = POSTS_PAGE_SIZE,
+): Promise<OlderPostsPage> {
+  const safeLimit = Math.min(MAX_POSTS_QUERY, Math.max(1, pageSize + 1));
+  const postsQuery = query(
+    collection(db, POSTS_COLLECTION),
+    orderBy('timestamp', 'desc'),
+    startAfter(oldestTimestamp),
+    limit(safeLimit),
+  );
+  const postsSnap = await getDocs(postsQuery);
+  const hasMoreOlder = postsSnap.docs.length > pageSize;
+  const pageDocs = postsSnap.docs.slice(0, pageSize);
+  const posts = pageDocs.map(mapPostSnapshotDoc).reverse();
+  return { posts, hasMoreOlder };
 }
 
 /**

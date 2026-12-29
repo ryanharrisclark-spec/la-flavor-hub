@@ -5,6 +5,7 @@ import {
   ChevronDown,
   Info,
   Pin,
+  RefreshCw,
   Search,
   Send,
   Share2,
@@ -20,8 +21,9 @@ import type {
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   getMediaBlob,
+  isCloudCacheFresh,
   loadChannelState,
-  loadVerifiedCloudCacheSync,
+  loadVerifiedCloudCacheMetaSync,
   loadVisitorReactions,
   saveChannelState,
   saveVisitorReactions,
@@ -29,8 +31,9 @@ import {
 import {
   applyVisitorReactionCloud,
   fetchCloudMediaAsBlob,
+  fetchLatestChannelPage,
+  fetchOlderPostsPage,
   resetMediaQuotaBackoff,
-  subscribeChannelAndPosts,
 } from './lib/cloudStore';
 import {
   ADMIN_EMAIL,
@@ -74,9 +77,15 @@ const EMPTY_ADMIN_STATE: ChannelState = {
 };
 
 export default function App() {
-  const [channelState, setChannelState] = useState<ChannelState | null>(() =>
-    loadVerifiedCloudCacheSync(),
+  const initialCacheMeta = useMemo(() => loadVerifiedCloudCacheMetaSync(), []);
+  const [channelState, setChannelState] = useState<ChannelState | null>(
+    () => initialCacheMeta?.state ?? null,
   );
+  const [hasMoreOlder, setHasMoreOlder] = useState<boolean>(
+    () => initialCacheMeta?.hasMoreOlder ?? false,
+  );
+  const [loadingOlder, setLoadingOlder] = useState<boolean>(false);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
   const [resolvedUrls, setResolvedUrls] = useState<Record<string, string>>({});
   const [visitorReactions, setVisitorReactions] = useState<VisitorReactionsMap>(() =>
     loadVisitorReactions(),
@@ -95,12 +104,18 @@ export default function App() {
   const [shareCopied, setShareCopied] = useState(false);
   const [toastText, setToastText] = useState<string | null>(null);
   const [adminOpen, setAdminOpen] = useState<boolean>(() => shouldOpenAdminFromUrl());
-  const [hasCloudChannelDoc, setHasCloudChannelDoc] = useState<boolean>(false);
-  const [cloudSynced, setCloudSynced] = useState<boolean>(false);
+  const [hasCloudChannelDoc, setHasCloudChannelDoc] = useState<boolean>(
+    () => Boolean(initialCacheMeta?.state),
+  );
+  const [cloudSynced, setCloudSynced] = useState<boolean>(
+    () => Boolean(initialCacheMeta && isCloudCacheFresh(initialCacheMeta.syncedAt)),
+  );
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [syncAttempt, setSyncAttempt] = useState<number>(0);
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [isAdminUser, setIsAdminUser] = useState<boolean>(false);
+  const cacheSyncedAtRef = useRef<number>(initialCacheMeta?.syncedAt ?? 0);
+  const isManualRefreshRef = useRef<boolean>(false);
 
   const showToast = useCallback((text: string) => {
     setToastText(text);
@@ -237,16 +252,20 @@ export default function App() {
     return unsub;
   }, []);
 
-  // Resolve cached media immediately on returning devices, and always subscribe live to Firestore.
-  // Brand-new devices NEVER flash old sample seed content — they see a clean skeleton until Firestore answers.
+  // Render cached posts immediately on load and only query Firestore when:
+  // 1) No verified cache exists yet, 2) Cache is older than 15 minutes, or 3) User taps Refresh.
   useEffect(() => {
     let mounted = true;
+    const manual = isManualRefreshRef.current;
+    isManualRefreshRef.current = false;
     cloudSettledRef.current = false;
-    setCloudError(null);
 
-    if (channelState) {
-      void refreshBlobUrls(channelState);
-    } else {
+    const currentCache = loadVerifiedCloudCacheMetaSync();
+    const hasLocalState = Boolean(currentCache?.state || channelState);
+
+    if (currentCache?.state) {
+      void refreshBlobUrls(currentCache.state);
+    } else if (!channelState) {
       void (async () => {
         const cached = await loadChannelState();
         if (!mounted || cloudSettledRef.current || !cached) return;
@@ -255,8 +274,24 @@ export default function App() {
       })();
     }
 
+    // Zero Firestore reads when returning visitors still have a fresh (< 15 min) cache
+    if (!manual && currentCache && isCloudCacheFresh(currentCache.syncedAt)) {
+      cloudSettledRef.current = true;
+      setHasCloudChannelDoc(true);
+      setCloudSynced(true);
+      setCloudError(null);
+      return () => {
+        mounted = false;
+      };
+    }
+
+    if (manual) {
+      resetMediaQuotaBackoff();
+      setRefreshing(true);
+    }
+
     let timeoutId: number | undefined;
-    if (!channelState) {
+    if (!hasLocalState) {
       // Safety net: never leave first-time visitors stuck on an endless loading screen
       timeoutId = window.setTimeout(() => {
         if (!mounted || cloudSettledRef.current) return;
@@ -267,32 +302,99 @@ export default function App() {
       }, 5000);
     }
 
-    const unsubscribeCloud = subscribeChannelAndPosts(
-      (snap) => {
+    void (async () => {
+      try {
+        const snap = await fetchLatestChannelPage();
         if (!mounted) return;
         cloudSettledRef.current = true;
         if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+        cacheSyncedAtRef.current = snap.syncedAt ?? Date.now();
         setHasCloudChannelDoc(snap.hasChannelDoc);
+        setHasMoreOlder(Boolean(snap.hasMoreOlder));
         setCloudSynced(true);
         setCloudError(null);
         setChannelState(snap.state);
         void refreshBlobUrls(snap.state);
-      },
-      (err) => {
+        if (manual) showToast('Feed updated');
+      } catch (err) {
         if (!mounted) return;
+        cloudSettledRef.current = true;
         if (timeoutId !== undefined) window.clearTimeout(timeoutId);
-        console.error('Real-time sync error:', err);
-        setCloudError(formatFriendlyFirebaseError(err, 'visitor'));
-      },
-    );
+        console.error('Channel fetch error:', err);
+        const friendly = formatFriendlyFirebaseError(err, 'visitor');
+        if (hasLocalState) {
+          // Keep showing cached posts seamlessly — never replace them with an error screen
+          if (manual) showToast(friendly);
+        } else {
+          // Only show a non-blocking notice when no cached data exists
+          setCloudError(friendly);
+        }
+      } finally {
+        if (mounted) setRefreshing(false);
+      }
+    })();
 
     return () => {
       mounted = false;
       if (timeoutId !== undefined) window.clearTimeout(timeoutId);
-      unsubscribeCloud();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshBlobUrls, syncAttempt]);
+
+  const handleManualRefresh = useCallback(() => {
+    if (refreshing) return;
+    isManualRefreshRef.current = true;
+    setCloudError(null);
+    setSyncAttempt((n) => n + 1);
+  }, [refreshing]);
+
+  const handleLoadOlderPosts = useCallback(async () => {
+    if (!channelState || loadingOlder || !hasMoreOlder) return;
+    const sorted = [...channelState.posts].sort(
+      (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime(),
+    );
+    const oldest = sorted[0];
+    if (!oldest) {
+      setHasMoreOlder(false);
+      return;
+    }
+
+    const scroller = feedScrollRef.current;
+    const prevScrollHeight = scroller?.scrollHeight ?? 0;
+    const prevScrollTop = scroller?.scrollTop ?? 0;
+
+    setLoadingOlder(true);
+    try {
+      const page = await fetchOlderPostsPage(oldest.timestamp);
+      const seenIds = new Set(channelState.posts.map((p) => p.id));
+      const uniqueOlder = page.posts.filter((p) => !seenIds.has(p.id));
+      const mergedPosts = [...uniqueOlder, ...channelState.posts];
+      const nextState: ChannelState = { ...channelState, posts: mergedPosts };
+
+      setChannelState(nextState);
+      setHasMoreOlder(page.hasMoreOlder);
+      await saveChannelState(nextState, {
+        hasMoreOlder: page.hasMoreOlder,
+        syncedAt: cacheSyncedAtRef.current || Date.now(),
+      });
+
+      // Preserve reading position when prepending older posts above the fold
+      requestAnimationFrame(() => {
+        if (scroller) {
+          const delta = scroller.scrollHeight - prevScrollHeight;
+          scroller.scrollTop = prevScrollTop + delta;
+        }
+      });
+
+      if (uniqueOlder.length === 0 && !page.hasMoreOlder) {
+        showToast('All posts loaded');
+      }
+    } catch (err) {
+      showToast(formatFriendlyFirebaseError(err, 'visitor'));
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [channelState, hasMoreOlder, loadingOlder, showToast]);
 
   // Revoke object URLs strictly on full unmount so retries keep loaded media intact
   useEffect(() => {
@@ -559,11 +661,13 @@ export default function App() {
   // Persist changes made from Admin Dashboard & refresh blob URLs immediately
   const handlePersistState = useCallback(
     async (next: ChannelState) => {
+      const now = Date.now();
+      cacheSyncedAtRef.current = now;
       setChannelState(next);
-      await saveChannelState(next);
+      await saveChannelState(next, { hasMoreOlder, syncedAt: now });
       await refreshBlobUrls(next);
     },
-    [refreshBlobUrls],
+    [hasMoreOlder, refreshBlobUrls],
   );
 
   // Allow visitors to add, remove, or change their reaction anytime (1 active reaction per post per visitor)
@@ -610,20 +714,26 @@ export default function App() {
 
       const nextState: ChannelState = { ...channelState, posts: nextPosts };
       setChannelState(nextState);
-      await saveChannelState(nextState);
+      await saveChannelState(nextState, {
+        hasMoreOlder,
+        syncedAt: cacheSyncedAtRef.current || Date.now(),
+      });
 
       try {
         await applyVisitorReactionCloud(postId, previousEmoji, emoji, isRemoving);
       } catch (err) {
         // Roll back optimistic change if server rejected it
         setChannelState(prevState);
-        void saveChannelState(prevState);
+        void saveChannelState(prevState, {
+          hasMoreOlder,
+          syncedAt: cacheSyncedAtRef.current || Date.now(),
+        });
         setVisitorReactions(prevVisitorMap);
         saveVisitorReactions(prevVisitorMap);
         showToast(formatFriendlyFirebaseError(err, 'visitor'));
       }
     },
-    [channelState, visitorReactions, showToast],
+    [channelState, visitorReactions, hasMoreOlder, showToast],
   );
 
   // Sync document title dynamically with channel name
@@ -978,6 +1088,17 @@ export default function App() {
             <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
               <button
                 type="button"
+                onClick={handleManualRefresh}
+                disabled={refreshing}
+                aria-label="Refresh posts"
+                title="Refresh posts"
+                className="w-10 h-10 rounded-full flex items-center justify-center text-[var(--tg-text-secondary)] hover:bg-[var(--tg-surface-subtle)] transition-colors cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-[17px] h-[17px] ${refreshing ? 'animate-spin text-[var(--tg-accent)]' : ''}`} />
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setSearchOpen((o) => !o)}
                 aria-label="Search posts"
                 aria-expanded={searchOpen}
@@ -1151,6 +1272,27 @@ export default function App() {
                 </button>
               ))}
             </div>
+
+            {/* On-demand pagination: load older posts only when requested */}
+            {hasMoreOlder && feedFilter === 'all' && !searchQuery.trim() && (
+              <div className="flex justify-center pt-1 pb-2">
+                <button
+                  type="button"
+                  onClick={() => void handleLoadOlderPosts()}
+                  disabled={loadingOlder}
+                  className="h-9 px-4 rounded-full bg-[var(--tg-surface)]/95 hover:bg-[var(--tg-accent-soft)] border border-[var(--tg-bubble-border)] text-xs font-semibold text-[var(--tg-accent)] transition-colors cursor-pointer disabled:opacity-60 inline-flex items-center gap-2 shadow-xs"
+                >
+                  {loadingOlder ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      <span>Loading older posts…</span>
+                    </>
+                  ) : (
+                    <span>Load older posts</span>
+                  )}
+                </button>
+              </div>
+            )}
 
             {visiblePosts.length === 0 ? (
               <div className="py-16 text-center px-4">

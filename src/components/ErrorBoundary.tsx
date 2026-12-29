@@ -17,12 +17,22 @@ export class ErrorBoundary extends Component<Props, State> {
     try {
       const parsed = JSON.parse(error.message) as { error?: string };
       if (parsed.error) {
-        friendly = parsed.error.includes('Missing or insufficient permissions')
-          ? 'You do not have permission to perform this action.'
-          : parsed.error;
+        const lower = parsed.error.toLowerCase();
+        if (lower.includes('quota') || lower.includes('resource-exhausted') || lower.includes('resource_exhausted')) {
+          friendly = 'This channel has temporarily reached its daily free traffic limit. It resets automatically at midnight Pacific time.';
+        } else if (parsed.error.includes('Missing or insufficient permissions')) {
+          friendly = 'You do not have permission to perform this action.';
+        } else {
+          friendly = parsed.error;
+        }
       }
     } catch {
-      if (error.message) friendly = error.message;
+      const lower = (error.message || '').toLowerCase();
+      if (lower.includes('quota') || lower.includes('resource-exhausted') || lower.includes('resource_exhausted')) {
+        friendly = 'This channel has temporarily reached its daily free traffic limit. It resets automatically at midnight Pacific time.';
+      } else if (error.message) {
+        friendly = error.message;
+      }
     }
     return { hasError: true, message: friendly };
   }

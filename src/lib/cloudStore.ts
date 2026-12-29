@@ -629,15 +629,21 @@ export async function saveChannelCloud(
       await setDoc(doc(db, CHANNEL_COLLECTION, CHANNEL_DOC_ID), payload);
     }
   } catch (error) {
-    try {
-      await setDoc(doc(db, CHANNEL_COLLECTION, CHANNEL_DOC_ID), payload);
-    } catch (innerError) {
-      handleFirestoreError(
-        innerError || error,
-        hasExistingDoc ? OperationType.UPDATE : OperationType.CREATE,
-        path,
-      );
+    const raw = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+    const isNotFound = raw.includes('not-found') || raw.includes('no document to update');
+    if (hasExistingDoc && isNotFound && !isQuotaExceededError(error)) {
+      try {
+        await setDoc(doc(db, CHANNEL_COLLECTION, CHANNEL_DOC_ID), payload);
+        return;
+      } catch (innerError) {
+        handleFirestoreError(innerError, OperationType.CREATE, path);
+      }
     }
+    handleFirestoreError(
+      error,
+      hasExistingDoc ? OperationType.UPDATE : OperationType.CREATE,
+      path,
+    );
   }
 }
 

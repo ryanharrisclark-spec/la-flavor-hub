@@ -78,6 +78,7 @@ interface AdminDashboardProps {
   resolvedUrls: Record<string, string>;
   hasCloudChannelDoc: boolean;
   cloudSynced: boolean;
+  cloudError?: string | null;
   authUser: User | null;
   isAdminUser: boolean;
   onStateChange: (next: ChannelState) => Promise<void>;
@@ -127,6 +128,7 @@ export function AdminDashboard({
   resolvedUrls,
   hasCloudChannelDoc,
   cloudSynced,
+  cloudError = null,
   authUser,
   isAdminUser,
   onStateChange,
@@ -941,7 +943,22 @@ export function AdminDashboard({
                 Switch Account
               </button>
             </>
-          ) : !hasCloudChannelDoc ? (
+          ) : cloudError && !cloudSynced ? (
+            <>
+              <span className="flex items-center gap-2 text-[var(--tg-danger)] font-medium">
+                <CloudOff className="w-4 h-4 shrink-0" />
+                {cloudError}
+              </span>
+              <button
+                type="button"
+                disabled={syncingAuth}
+                onClick={() => void handleGoogleSignOut()}
+                className="text-xs font-medium text-[var(--tg-text-secondary)] hover:text-[var(--tg-text)] cursor-pointer whitespace-nowrap"
+              >
+                Sign out
+              </button>
+            </>
+          ) : cloudSynced && !hasCloudChannelDoc ? (
             <>
               <span className="flex items-center gap-2 text-[var(--tg-text)] font-medium">
                 <Cloud className="w-4 h-4 text-[var(--tg-accent)] shrink-0" />

@@ -32,7 +32,12 @@ import {
   resetMediaQuotaBackoff,
   subscribeChannelAndPosts,
 } from './lib/cloudStore';
-import { auth, checkIsAdminUser, formatFriendlyFirebaseError } from './lib/firebase';
+import {
+  ADMIN_EMAIL,
+  auth,
+  checkIsAdminUser,
+  formatFriendlyFirebaseError,
+} from './lib/firebase';
 import {
   formatCount,
   formatDateDivider,
@@ -54,6 +59,19 @@ function shouldOpenAdminFromUrl(): boolean {
   const params = new URLSearchParams(window.location.search);
   return hash === '#admin' || hash.startsWith('#admin/') || params.has('admin');
 }
+
+const EMPTY_ADMIN_STATE: ChannelState = {
+  channel: {
+    name: 'La Flavor Hub',
+    avatarSrc: '',
+    description: '',
+    subscribers: 0,
+    telegramUrl: 'https://t.me/Laflavorhubshop',
+    verified: true,
+  },
+  settings: { reactionsEnabled: true },
+  posts: [],
+};
 
 export default function App() {
   const [channelState, setChannelState] = useState<ChannelState | null>(() =>
@@ -208,6 +226,10 @@ export default function App() {
         setIsAdminUser(false);
         return;
       }
+      if (user.emailVerified && user.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()) {
+        setIsAdminUser(true);
+        return;
+      }
       void checkIsAdminUser(user).then((ok) => {
         setIsAdminUser(ok);
       });
@@ -242,7 +264,7 @@ export default function App() {
           curr ??
           'The channel is taking longer than expected to respond. Please check your connection and try again.',
         );
-      }, 6500);
+      }, 5000);
     }
 
     const unsubscribeCloud = subscribeChannelAndPosts(
@@ -611,33 +633,55 @@ export default function App() {
     }
   }, [channelState?.channel.name]);
 
+  const renderAdminOverlay = () =>
+    adminOpen ? (
+      <AdminDashboard
+        state={channelState ?? EMPTY_ADMIN_STATE}
+        resolvedUrls={resolvedUrls}
+        hasCloudChannelDoc={hasCloudChannelDoc}
+        cloudSynced={cloudSynced}
+        cloudError={cloudError}
+        authUser={authUser}
+        isAdminUser={isAdminUser}
+        onStateChange={handlePersistState}
+        onRefreshBlobUrls={refreshBlobUrls}
+        onClose={handleCloseAdmin}
+      />
+    ) : null;
+
   if (!channelState) {
     if (cloudError) {
       return (
-        <div className="h-[100dvh] w-full flex items-center justify-center bg-[var(--tg-bg)] p-6 text-center">
-          <div
-            className="w-full max-w-sm rounded-2xl bg-[var(--tg-surface)] border border-[var(--tg-border)] p-6 space-y-3"
-            style={{ boxShadow: 'var(--tg-shadow-bubble)' }}
-          >
-            <h1 className="font-display text-lg font-bold text-[var(--tg-text)]">
-              Unable to load channel
-            </h1>
-            <p className="text-sm text-[var(--tg-text-secondary)] leading-relaxed">
-              {cloudError}
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                resetMediaQuotaBackoff();
-                setCloudError(null);
-                setSyncAttempt((n) => n + 1);
-              }}
-              className="mt-2 h-11 px-6 rounded-xl bg-[var(--tg-accent)] hover:bg-[var(--tg-accent-hover)] text-white text-sm font-semibold transition-colors cursor-pointer active:scale-[0.98]"
+        <>
+          <div className="h-[100dvh] w-full flex items-center justify-center bg-[var(--tg-bg)] p-6 text-center">
+            <div
+              className="w-full max-w-sm rounded-2xl bg-[var(--tg-surface)] border border-[var(--tg-border)] p-6 space-y-3"
+              style={{ boxShadow: 'var(--tg-shadow-bubble)' }}
             >
-              Try Again
-            </button>
+              <h1
+                onClick={handleHeaderSecretTap}
+                className="font-display text-lg font-bold text-[var(--tg-text)] select-none"
+              >
+                Unable to load channel
+              </h1>
+              <p className="text-sm text-[var(--tg-text-secondary)] leading-relaxed">
+                {cloudError}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  resetMediaQuotaBackoff();
+                  setCloudError(null);
+                  setSyncAttempt((n) => n + 1);
+                }}
+                className="mt-2 h-11 px-6 rounded-xl bg-[var(--tg-accent)] hover:bg-[var(--tg-accent-hover)] text-white text-sm font-semibold transition-colors cursor-pointer active:scale-[0.98]"
+              >
+                Try Again
+              </button>
+            </div>
           </div>
-        </div>
+          {renderAdminOverlay()}
+        </>
       );
     }
 
@@ -692,6 +736,7 @@ export default function App() {
             </div>
           </main>
         </div>
+        {renderAdminOverlay()}
       </div>
     );
   }
@@ -1285,19 +1330,7 @@ export default function App() {
       )}
 
       {/* Hidden Password-Protected Admin Dashboard (no public button or link anywhere) */}
-      {adminOpen && (
-        <AdminDashboard
-          state={channelState}
-          resolvedUrls={resolvedUrls}
-          hasCloudChannelDoc={hasCloudChannelDoc}
-          cloudSynced={cloudSynced}
-          authUser={authUser}
-          isAdminUser={isAdminUser}
-          onStateChange={handlePersistState}
-          onRefreshBlobUrls={refreshBlobUrls}
-          onClose={handleCloseAdmin}
-        />
-      )}
+      {renderAdminOverlay()}
     </div>
   );
 }
